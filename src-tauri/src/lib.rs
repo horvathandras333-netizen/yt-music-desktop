@@ -1,0 +1,808 @@
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::{NewWindowResponse, PageLoadEvent},
+    window::{Effect, EffectState, EffectsBuilder},
+    AppHandle, Emitter, Listener, LogicalPosition, LogicalSize, Manager, PhysicalPosition,
+    PhysicalSize, Position, Size, State, Theme, Webview, WebviewBuilder, WebviewUrl, Window,
+    WindowBuilder, WindowEvent,
+};
+use tauri_plugin_opener::OpenerExt;
+
+const TITLEBAR_HEIGHT: f64 = 40.0;
+const MINI_WIDTH: f64 = 392.0;
+const MINI_HEIGHT: f64 = 156.0;
+const YTM_URL: &str = "https://music.youtube.com/";
+const GOOGLE_LOGIN_URL: &str =
+    "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F";
+const GOOGLE_SWITCH_URL: &str =
+    "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fmusic.youtube.com%2F";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    Normal,
+    AuthWeb,
+    MiniPlayer,
+    Settings,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackState {
+    pub title: String,
+    pub artist: String,
+    pub artwork: String,
+    pub is_playing: bool,
+    pub current_time: f64,
+    pub duration: f64,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub is_muted: bool,
+    pub is_liked: bool,
+    #[serde(default)]
+    pub repeat: String,
+    #[serde(default)]
+    pub video_id: String,
+    #[serde(default)]
+    pub playlist_id: String,
+    #[serde(default)]
+    pub is_ready: bool,
+    pub is_signed_in: bool,
+    #[serde(default)]
+    pub avatar_url: String,
+}
+
+fn default_volume() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellStatePayload {
+    pub mode: ViewMode,
+    pub always_on_top: bool,
+    pub close_to_tray: bool,
+    pub minimize_ads: bool,
+    pub is_maximized: bool,
+    pub playback: PlaybackState,
+}
+
+pub struct AppState {
+    inner: Mutex<InnerState>,
+}
+
+struct InnerState {
+    mode: ViewMode,
+    mode_before_settings: ViewMode,
+    always_on_top: bool,
+    always_on_top_before_mini: bool,
+    close_to_tray: bool,
+    minimize_ads: bool,
+    auto_return_from_auth: bool,
+    saved_normal_size: (f64, f64),
+    playback: PlaybackState,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(InnerState {
+                mode: ViewMode::Normal,
+                mode_before_settings: ViewMode::Normal,
+                always_on_top: false,
+                always_on_top_before_mini: false,
+                close_to_tray: true,
+                minimize_ads: true,
+                auto_return_from_auth: false,
+                saved_normal_size: (1280.0, 840.0),
+                playback: PlaybackState::default(),
+            }),
+        }
+    }
+}
+
+fn is_allowed_auth_or_ytm_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "music.youtube.com"
+        || h == "www.youtube.com"
+        || h == "youtube.com"
+        || h == "accounts.google.com"
+        || h == "accounts.youtube.com"
+        || h == "myaccount.google.com"
+        || h == "consent.google.com"
+        || h == "consent.youtube.com"
+        || h == "gds.google.com"
+        || h == "ogs.google.com"
+        || h == "www.google.com"
+        || h == "studio.youtube.com"
+        || h.ends_with(".accounts.google.com")
+}
+
+fn ensure_chrome(webview: &Webview) -> Result<(), String> {
+    if webview.label() != "chrome" {
+        return Err("unauthorized webview".into());
+    }
+    Ok(())
+}
+
+fn get_shell_payload(app: &AppHandle, state: &AppState) -> ShellStatePayload {
+    let is_maximized = app
+        .get_window("main")
+        .and_then(|w| w.is_maximized().ok())
+        .unwrap_or(false);
+    let inner = state.inner.lock().unwrap();
+    ShellStatePayload {
+        mode: inner.mode,
+        always_on_top: inner.always_on_top,
+        close_to_tray: inner.close_to_tray,
+        minimize_ads: inner.minimize_ads,
+        is_maximized,
+        playback: inner.playback.clone(),
+    }
+}
+
+fn emit_shell_state(app: &AppHandle, state: &AppState) {
+    let payload = get_shell_payload(app, state);
+    if let Some(chrome) = app.get_webview("chrome") {
+        let _ = chrome.emit("shell-state", payload);
+    }
+}
+
+fn sync_webview_bounds(window: &Window, mode: ViewMode) {
+    let Ok(phys_size) = window.inner_size() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let _w = phys_size.width as f64;
+    let h = phys_size.height as f64;
+    let bar_h = (TITLEBAR_HEIGHT * scale).round();
+
+    if let Some(chrome) = window.app_handle().get_webview("chrome") {
+        let _ = chrome.set_position(Position::Physical(PhysicalPosition::new(0, 0)));
+        let _ = chrome.set_size(Size::Physical(PhysicalSize::new(
+            phys_size.width,
+            phys_size.height,
+        )));
+    }
+
+    if let Some(ytm) = window.app_handle().get_webview("ytm") {
+        match mode {
+            ViewMode::AuthWeb => {
+                let ytm_h = (h - bar_h).max(1.0) as u32;
+                let _ = ytm.set_position(Position::Physical(PhysicalPosition::new(0, bar_h as i32)));
+                let _ = ytm.set_size(Size::Physical(PhysicalSize::new(phys_size.width, ytm_h)));
+                let _ = ytm.show();
+            }
+            ViewMode::Normal | ViewMode::MiniPlayer | ViewMode::Settings => {
+                // Keep WebView2 visible offscreen at a real viewport size so Chromium/YTM MSE
+                // buffers and plays audio without background-occlusion throttling.
+                let ytm_w = (960.0 * scale).round() as u32;
+                let ytm_h = (540.0 * scale).round() as u32;
+                let off_x = (-10000.0 * scale).round() as i32;
+                let off_y = (-10000.0 * scale).round() as i32;
+                let _ = ytm.set_position(Position::Physical(PhysicalPosition::new(off_x, off_y)));
+                let _ = ytm.set_size(Size::Physical(PhysicalSize::new(ytm_w, ytm_h)));
+                let _ = ytm.show();
+            }
+        }
+    }
+}
+
+fn apply_view_mode(app: &AppHandle, state: &AppState, next_mode: ViewMode) -> Result<(), String> {
+    let window = app.get_window("main").ok_or("main window missing")?;
+    let mut target_size: Option<(f64, f64)> = None;
+    let mut target_min_size: Option<(f64, f64)> = None;
+    let mut target_aot: Option<bool> = None;
+    let mut target_resizable: Option<bool> = None;
+
+    {
+        let mut inner = state.inner.lock().unwrap();
+        let prev_mode = inner.mode;
+        if prev_mode == next_mode {
+            return Ok(());
+        }
+
+        if prev_mode == ViewMode::Normal || prev_mode == ViewMode::AuthWeb {
+            if let (Ok(phys), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+                let is_max = window.is_maximized().unwrap_or(false);
+                if !is_max && phys.width > 0 && phys.height > 0 {
+                    inner.saved_normal_size = (
+                        (phys.width as f64 / scale).max(680.0),
+                        (phys.height as f64 / scale).max(480.0),
+                    );
+                }
+            }
+        }
+
+        match next_mode {
+            ViewMode::MiniPlayer => {
+                if window.is_maximized().unwrap_or(false) {
+                    let _ = window.unmaximize();
+                }
+                inner.always_on_top_before_mini = inner.always_on_top;
+                inner.always_on_top = true;
+                target_aot = Some(true);
+                target_min_size = Some((MINI_WIDTH, MINI_HEIGHT));
+                target_size = Some((MINI_WIDTH, MINI_HEIGHT));
+                target_resizable = Some(false);
+            }
+            ViewMode::Normal | ViewMode::AuthWeb => {
+                if prev_mode == ViewMode::MiniPlayer {
+                    inner.always_on_top = inner.always_on_top_before_mini;
+                    target_aot = Some(inner.always_on_top);
+                    target_min_size = Some((760.0, 520.0));
+                    target_size = Some(inner.saved_normal_size);
+                    target_resizable = Some(true);
+                }
+                if next_mode == ViewMode::Normal {
+                    inner.auto_return_from_auth = false;
+                }
+            }
+            ViewMode::Settings => {
+                inner.mode_before_settings = prev_mode;
+                if prev_mode == ViewMode::MiniPlayer {
+                    inner.always_on_top = inner.always_on_top_before_mini;
+                    target_aot = Some(inner.always_on_top);
+                    target_min_size = Some((760.0, 520.0));
+                    target_size = Some(inner.saved_normal_size);
+                    target_resizable = Some(true);
+                }
+            }
+        }
+
+        inner.mode = next_mode;
+    }
+
+    if let Some(resizable) = target_resizable {
+        let _ = window.set_resizable(resizable);
+    }
+    if let Some((mw, mh)) = target_min_size {
+        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(mw, mh))));
+    }
+    if let Some((w, h)) = target_size {
+        let _ = window.set_size(Size::Logical(LogicalSize::new(w, h)));
+    }
+    if let Some(aot) = target_aot {
+        let _ = window.set_always_on_top(aot);
+    }
+
+    sync_webview_bounds(&window, next_mode);
+    emit_shell_state(app, state);
+    Ok(())
+}
+
+fn run_ytm_player_action(app: &AppHandle, action: &str) {
+    let Some(ytm) = app.get_webview("ytm") else {
+        return;
+    };
+    let script = match action {
+        "play_pause" => {
+            r#"(() => {
+                const btn = document.querySelector('ytmusic-player-bar .play-pause-button');
+                if (btn) { btn.click(); return; }
+                const v = document.querySelector('video');
+                if (v) { v.paused ? v.play() : v.pause(); }
+            })()"#
+        }
+        "next" => {
+            r#"(() => {
+                const btn = document.querySelector('ytmusic-player-bar .next-button');
+                if (btn) btn.click();
+            })()"#
+        }
+        "prev" => {
+            r#"(() => {
+                const btn = document.querySelector('ytmusic-player-bar .previous-button');
+                if (btn) btn.click();
+            })()"#
+        }
+        "like" => {
+            r#"(() => {
+                const btn = document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer #button-shape-like button');
+                if (btn) btn.click();
+            })()"#
+        }
+        "shuffle" => {
+            r#"(() => {
+                const btn = document.querySelector('ytmusic-player-bar .shuffle');
+                if (btn) btn.click();
+            })()"#
+        }
+        "repeat" => {
+            r#"(() => {
+                const btn = document.querySelector('ytmusic-player-bar .repeat');
+                if (btn) btn.click();
+            })()"#
+        }
+        _ => return,
+    };
+    let _ = ytm.eval(script);
+}
+
+#[tauri::command]
+fn get_shell_state(app: AppHandle, webview: Webview, state: State<AppState>) -> Result<ShellStatePayload, String> {
+    ensure_chrome(&webview)?;
+    Ok(get_shell_payload(&app, &state))
+}
+
+#[tauri::command]
+fn ytm_rpc(
+    app: AppHandle,
+    webview: Webview,
+    req_id: String,
+    kind: String,
+    params: Option<JsonValue>,
+) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    let ytm = app.get_webview("ytm").ok_or("ytm webview missing")?;
+    let id_json = serde_json::to_string(&req_id).map_err(|e| e.to_string())?;
+    let kind_json = serde_json::to_string(&kind).map_err(|e| e.to_string())?;
+    let params_json = serde_json::to_string(&params.unwrap_or_else(|| JsonValue::Object(Default::default())))
+        .map_err(|e| e.to_string())?;
+
+    let script = format!(
+        "(() => {{ if (window.__ytmRpc) {{ window.__ytmRpc({id_json}, {kind_json}, {params_json}); }} else {{ try {{ window.__TAURI_INTERNALS__?.invoke('plugin:event|emit', {{ event: 'ytm-rpc-res', payload: {{ reqId: {id_json}, ok: false, error: 'Engine starting up' }} }}); }} catch(_) {{}} }} }})()"
+    );
+    ytm.eval(&script).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn nav_action(
+    app: AppHandle,
+    webview: Webview,
+    state: State<AppState>,
+    action: String,
+) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    let ytm = app.get_webview("ytm").ok_or("ytm webview missing")?;
+
+    match action.as_str() {
+        "signin" => {
+            {
+                let mut inner = state.inner.lock().unwrap();
+                inner.auto_return_from_auth = true;
+            }
+            let _ = ytm.eval(&format!("window.location.href = '{}';", GOOGLE_LOGIN_URL));
+            apply_view_mode(&app, &state, ViewMode::AuthWeb)?;
+        }
+        "switch_account" => {
+            {
+                let mut inner = state.inner.lock().unwrap();
+                inner.auto_return_from_auth = true;
+            }
+            let _ = ytm.eval(&format!("window.location.href = '{}';", GOOGLE_SWITCH_URL));
+            apply_view_mode(&app, &state, ViewMode::AuthWeb)?;
+        }
+        "open_web" => {
+            {
+                let mut inner = state.inner.lock().unwrap();
+                inner.auto_return_from_auth = false;
+            }
+            apply_view_mode(&app, &state, ViewMode::AuthWeb)?;
+        }
+        "close_web" => {
+            apply_view_mode(&app, &state, ViewMode::Normal)?;
+        }
+        "reload" => {
+            ytm.eval("window.location.reload();").map_err(|e| e.to_string())?;
+        }
+        _ => return Err("unknown nav action".into()),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn player_action(app: AppHandle, webview: Webview, action: String) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    run_ytm_player_action(&app, &action);
+    Ok(())
+}
+
+#[tauri::command]
+fn seek_to(app: AppHandle, webview: Webview, seconds: f64) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err("invalid timestamp".into());
+    }
+    let ytm = app.get_webview("ytm").ok_or("ytm webview missing")?;
+    let js = format!(
+        "(() => {{ const v = document.querySelector('video'); if (v && isFinite({seconds})) v.currentTime = {seconds}; }})()"
+    );
+    ytm.eval(&js).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_volume(
+    app: AppHandle,
+    webview: Webview,
+    volume: Option<f64>,
+    muted: Option<bool>,
+) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    let ytm = app.get_webview("ytm").ok_or("ytm webview missing")?;
+    let mut parts = Vec::new();
+    if let Some(v) = volume {
+        if v.is_finite() {
+            let clamped = v.clamp(0.0, 1.0);
+            parts.push(format!("v.volume = {clamped};"));
+            if clamped > 0.0 && muted.is_none() {
+                parts.push("v.muted = false;".to_string());
+            }
+        }
+    }
+    if let Some(m) = muted {
+        parts.push(format!("v.muted = {m};"));
+    }
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let js = format!(
+        "(() => {{ const v = document.querySelector('video'); if (v) {{ {} }} }})()",
+        parts.join(" ")
+    );
+    ytm.eval(&js).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_mini_player(app: AppHandle, webview: Webview, state: State<AppState>) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    let current = state.inner.lock().unwrap().mode;
+    let next = if current == ViewMode::MiniPlayer {
+        ViewMode::Normal
+    } else {
+        ViewMode::MiniPlayer
+    };
+    apply_view_mode(&app, &state, next)
+}
+
+#[tauri::command]
+fn set_view_mode(
+    app: AppHandle,
+    webview: Webview,
+    state: State<AppState>,
+    mode: ViewMode,
+) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    apply_view_mode(&app, &state, mode)
+}
+
+#[tauri::command]
+fn toggle_settings(app: AppHandle, webview: Webview, state: State<AppState>) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    let next = {
+        let inner = state.inner.lock().unwrap();
+        if inner.mode == ViewMode::Settings {
+            if inner.mode_before_settings == ViewMode::Settings {
+                ViewMode::Normal
+            } else {
+                inner.mode_before_settings
+            }
+        } else {
+            ViewMode::Settings
+        }
+    };
+    apply_view_mode(&app, &state, next)
+}
+
+#[tauri::command]
+fn toggle_always_on_top(app: AppHandle, webview: Webview, state: State<AppState>) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    let window = app.get_window("main").ok_or("main window missing")?;
+    let next = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.always_on_top = !inner.always_on_top;
+        if inner.mode != ViewMode::MiniPlayer {
+            inner.always_on_top_before_mini = inner.always_on_top;
+        }
+        inner.always_on_top
+    };
+    window.set_always_on_top(next).map_err(|e| e.to_string())?;
+    emit_shell_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+fn update_settings(
+    app: AppHandle,
+    webview: Webview,
+    state: State<AppState>,
+    close_to_tray: Option<bool>,
+    minimize_ads: Option<bool>,
+) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    let ads_val = {
+        let mut inner = state.inner.lock().unwrap();
+        if let Some(v) = close_to_tray {
+            inner.close_to_tray = v;
+        }
+        if let Some(v) = minimize_ads {
+            inner.minimize_ads = v;
+        }
+        inner.minimize_ads
+    };
+    if minimize_ads.is_some() {
+        if let Some(ytm) = app.get_webview("ytm") {
+            let _ = ytm.eval(&format!(
+                "window.__setMinimizeAds && window.__setMinimizeAds({ads_val});"
+            ));
+        }
+    }
+    emit_shell_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+fn window_action(app: AppHandle, webview: Webview, state: State<AppState>, action: String) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    let window = app.get_window("main").ok_or("main window missing")?;
+    match action.as_str() {
+        "minimize" => window.minimize().map_err(|e| e.to_string())?,
+        "maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                window.unmaximize().map_err(|e| e.to_string())?;
+            } else {
+                window.maximize().map_err(|e| e.to_string())?;
+            }
+            emit_shell_state(&app, &state);
+        }
+        "close" => {
+            let close_to_tray = state.inner.lock().unwrap().close_to_tray;
+            if close_to_tray {
+                let _ = window.hide();
+            } else {
+                app.exit(0);
+            }
+        }
+        "quit" => app.exit(0),
+        _ => return Err("unknown window action".into()),
+    }
+    Ok(())
+}
+
+fn show_and_focus_main(app: &AppHandle) {
+    if let Some(window) = app.get_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Show YouTube Music", true, None::<&str>)?;
+    let mini_item = MenuItem::with_id(app, "mini", "Toggle Mini-Player", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let play_item = MenuItem::with_id(app, "play_pause", "Play / Pause", true, None::<&str>)?;
+    let next_item = MenuItem::with_id(app, "next", "Next Track", true, None::<&str>)?;
+    let prev_item = MenuItem::with_id(app, "prev", "Previous Track", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item, &mini_item, &sep1, &play_item, &next_item, &prev_item, &sep2, &quit_item,
+        ],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .menu(&menu)
+        .tooltip("YouTube Music")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_and_focus_main(app),
+            "mini" => {
+                show_and_focus_main(app);
+                let state = app.state::<AppState>();
+                let current = state.inner.lock().unwrap().mode;
+                let next = if current == ViewMode::MiniPlayer {
+                    ViewMode::Normal
+                } else {
+                    ViewMode::MiniPlayer
+                };
+                let _ = apply_view_mode(app, &state, next);
+            }
+            "play_pause" => run_ytm_player_action(app, "play_pause"),
+            "next" => run_ytm_player_action(app, "next"),
+            "prev" => run_ytm_player_action(app, "prev"),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_and_focus_main(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            get_shell_state,
+            ytm_rpc,
+            nav_action,
+            player_action,
+            seek_to,
+            set_volume,
+            toggle_mini_player,
+            set_view_mode,
+            toggle_settings,
+            toggle_always_on_top,
+            update_settings,
+            window_action,
+        ])
+        .setup(|app| {
+            let app_for_playback = app.handle().clone();
+            app.listen("ytm-playback", move |event| {
+                if let Ok(mut sanitized) = serde_json::from_str::<PlaybackState>(event.payload()) {
+                    sanitized.title = sanitized.title.chars().take(160).collect();
+                    sanitized.artist = sanitized.artist.chars().take(160).collect();
+                    sanitized.artwork = sanitized.artwork.chars().take(512).collect();
+                    if !sanitized.avatar_url.starts_with("https://") {
+                        sanitized.avatar_url.clear();
+                    } else {
+                        sanitized.avatar_url = sanitized.avatar_url.chars().take(512).collect();
+                    }
+
+                    let app_state = app_for_playback.state::<AppState>();
+                    let should_auto_return = {
+                        let mut inner = app_state.inner.lock().unwrap();
+                        inner.playback = sanitized.clone();
+                        inner.mode == ViewMode::AuthWeb
+                            && inner.auto_return_from_auth
+                            && sanitized.is_signed_in
+                            && sanitized.is_ready
+                    };
+
+                    if should_auto_return {
+                        let _ = apply_view_mode(&app_for_playback, &app_state, ViewMode::Normal);
+                    } else if let Some(chrome) = app_for_playback.get_webview("chrome") {
+                        let _ = chrome.emit("playback-updated", sanitized);
+                    }
+                }
+            });
+
+            let app_for_resp = app.handle().clone();
+            app.listen("ytm-rpc-res", move |event| {
+                if let Ok(payload) = serde_json::from_str::<JsonValue>(event.payload()) {
+                    if let Some(chrome) = app_for_resp.get_webview("chrome") {
+                        let _ = chrome.emit("ytm-response", payload);
+                    }
+                }
+            });
+
+            let app_for_mini = app.handle().clone();
+            app.listen("ytm-toggle-mini", move |_| {
+                let state = app_for_mini.state::<AppState>();
+                let current = state.inner.lock().unwrap().mode;
+                let next = if current == ViewMode::MiniPlayer {
+                    ViewMode::Normal
+                } else {
+                    ViewMode::MiniPlayer
+                };
+                let _ = apply_view_mode(&app_for_mini, &state, next);
+            });
+
+            let initial_w = 1280.0;
+            let initial_h = 840.0;
+
+            let effects = EffectsBuilder::new()
+                .effect(Effect::Mica)
+                .state(EffectState::Active)
+                .build();
+
+            let window = WindowBuilder::new(app, "main")
+                .title("YouTube Music")
+                .inner_size(initial_w, initial_h)
+                .min_inner_size(760.0, 520.0)
+                .decorations(false)
+                .transparent(true)
+                .shadow(true)
+                .theme(Some(Theme::Dark))
+                .effects(effects)
+                .center()
+                .build()?;
+
+            const SHARED_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion";
+
+            let chrome_builder =
+                WebviewBuilder::new("chrome", WebviewUrl::App("index.html".into()))
+                    .transparent(true)
+                    .additional_browser_args(SHARED_BROWSER_ARGS);
+
+            let _chrome = window.add_child(
+                chrome_builder,
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(initial_w, initial_h),
+            )?;
+
+            let app_for_popup = app.handle().clone();
+            let app_for_load = app.handle().clone();
+            let ytm_url: tauri::Url = YTM_URL.parse().expect("valid ytm url");
+            let ytm_builder = WebviewBuilder::new("ytm", WebviewUrl::External(ytm_url))
+                .additional_browser_args(SHARED_BROWSER_ARGS)
+                .initialization_script(include_str!("ytm_inject.js"))
+                .on_page_load(move |_wv, payload| {
+                    if matches!(payload.event(), PageLoadEvent::Finished) {
+                        let host = payload.url().host_str().unwrap_or_default();
+                        if host == "consent.youtube.com" || host == "consent.google.com" {
+                            let state = app_for_load.state::<AppState>();
+                            {
+                                let mut inner = state.inner.lock().unwrap();
+                                inner.auto_return_from_auth = true;
+                            }
+                            let _ = apply_view_mode(&app_for_load, &state, ViewMode::AuthWeb);
+                        } else if host == "music.youtube.com" {
+                            let state = app_for_load.state::<AppState>();
+                            let ads_val = state.inner.lock().unwrap().minimize_ads;
+                            let _ = _wv.eval(&format!(
+                                "window.__setMinimizeAds && window.__setMinimizeAds({ads_val});"
+                            ));
+                        }
+                    }
+                })
+                .on_new_window(move |url, _features| {
+                    if let Some(host) = url.host_str() {
+                        if is_allowed_auth_or_ytm_host(host) {
+                            return NewWindowResponse::Allow;
+                        }
+                    }
+                    let _ = app_for_popup.opener().open_url(url.as_str(), None::<&str>);
+                    NewWindowResponse::Deny
+                });
+
+            let _ytm = window.add_child(
+                ytm_builder,
+                LogicalPosition::new(-10000.0, -10000.0),
+                LogicalSize::new(960.0, 540.0),
+            )?;
+
+            let app_handle = app.handle().clone();
+            window.on_window_event(move |event| match event {
+                WindowEvent::Resized(_) => {
+                    let state = app_handle.state::<AppState>();
+                    let mode = state.inner.lock().unwrap().mode;
+                    if let Some(w) = app_handle.get_window("main") {
+                        sync_webview_bounds(&w, mode);
+                        emit_shell_state(&app_handle, &state);
+                    }
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    let state = app_handle.state::<AppState>();
+                    let close_to_tray = state.inner.lock().unwrap().close_to_tray;
+                    if close_to_tray {
+                        api.prevent_close();
+                        if let Some(w) = app_handle.get_window("main") {
+                            let _ = w.hide();
+                        }
+                    }
+                }
+                _ => {}
+            });
+
+            setup_tray(app.handle())?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running YouTube Music Desktop");
+}

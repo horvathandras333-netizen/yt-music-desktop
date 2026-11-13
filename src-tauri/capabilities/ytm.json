@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "ytm-bridge",
+  "description": "Allow music.youtube.com to emit playback state and mini-player shortcut events",
+  "windows": ["main"],
+  "webviews": ["ytm"],
+  "remote": {
+    "urls": ["https://music.youtube.com/*"]
+  },
+  "permissions": [
+    "core:event:allow-emit"
+  ]
+}
