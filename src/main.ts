@@ -1,6 +1,5 @@
 import './styles.css';
-import { listen } from '@tauri-apps/api/event';
-import { api, initRpcBridge } from './api';
+import { api, initRpcBridge, listenRelay } from './api';
 import type {
   BrowseResponse,
   MediaItem,
@@ -81,12 +80,28 @@ const historyStack: RouteEntry[] = [{ kind: 'home' }];
 let historyIndex = 0;
 let libraryTab: 'playlists' | 'liked' | 'albums' | 'artists' = 'playlists';
 let stageTab: 'queue' | 'lyrics' = 'queue';
-let homeLoadedOnce = false;
 let playlistsLoadedForAuth = false;
 let cachedQueueKey = '';
 let cachedNext: NextResponse | null = null;
 let cachedLyrics: { browseId: string; text: string; source: string } | null = null;
 let renderSeq = 0;
+let volDragging = false;
+let lastBrowse: { key: string; res: BrowseResponse } | null = null;
+let reuseBrowseOnce = false;
+
+type TrackLayout = 'list' | 'grid';
+let browseView: TrackLayout = (() => {
+  try {
+    return localStorage.getItem('ytm_browse_view') === 'grid' ? 'grid' : 'list';
+  } catch (_) {
+    return 'list';
+  }
+})();
+
+const LIST_SVG =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="5.5" y1="4" x2="14" y2="4"/><line x1="5.5" y1="8" x2="14" y2="8"/><line x1="5.5" y1="12" x2="14" y2="12"/><circle cx="2.5" cy="4" r="0.6" fill="currentColor"/><circle cx="2.5" cy="8" r="0.6" fill="currentColor"/><circle cx="2.5" cy="12" r="0.6" fill="currentColor"/></svg>';
+const GRID_SVG =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>';
 
 function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '0:00';
@@ -113,6 +128,34 @@ function makeEl<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+/** Animated "now playing" bars; CSS shows them only on the playing item. */
+function buildEq(className = ''): HTMLSpanElement {
+  const eq = makeEl('span', `eq ${className}`.trim());
+  eq.setAttribute('aria-hidden', 'true');
+  eq.append(makeEl('i'), makeEl('i'), makeEl('i'));
+  return eq;
+}
+
+/** Ask Google's image CDN for a larger square so song art stays sharp in grid cards. */
+function largeThumb(url: string): string {
+  return url.replace(/=w\d+-h\d+/, '=w400-h400');
+}
+
+/** Mark the playing track (rows, cards) and playlist (sidebar) from live playback state. */
+function refreshPlayingMarks() {
+  const { videoId, playlistId, isPlaying } = currentPlayback;
+  mainStage.querySelectorAll<HTMLElement>('[data-video-id]').forEach((node) => {
+    const on = Boolean(videoId) && node.dataset.videoId === videoId;
+    node.classList.toggle('playing', on);
+    node.classList.toggle('paused', on && !isPlaying);
+  });
+  sidebarPlaylists.querySelectorAll<HTMLElement>('[data-playlist-id]').forEach((node) => {
+    const on = Boolean(playlistId) && node.dataset.playlistId === playlistId;
+    node.classList.toggle('now-playing', on);
+    node.classList.toggle('paused', on && !isPlaying);
+  });
+}
+
 function currentRoute(): RouteEntry {
   return historyStack[historyIndex];
 }
@@ -124,6 +167,12 @@ function updateNavUI() {
   document.querySelectorAll<HTMLButtonElement>('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.route === route.kind);
   });
+  sidebarPlaylists.querySelectorAll<HTMLElement>('.playlist-item').forEach((node) => {
+    node.classList.toggle(
+      'active',
+      route.kind === 'browse' && Boolean(route.browseId) && node.dataset.browse === route.browseId
+    );
+  });
 }
 
 function navigateTo(entry: RouteEntry) {
@@ -134,9 +183,9 @@ function navigateTo(entry: RouteEntry) {
   void renderCurrentRoute();
 }
 
-function openItem(item: MediaItem) {
+function openItem(item: MediaItem, fallbackPlaylistId = '') {
   if (item.videoId && item.kind === 'song') {
-    void api.playMedia(item.videoId, item.playlistId);
+    void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId);
     return;
   }
   if (item.browseId) {
@@ -177,12 +226,14 @@ function renderErrorState(title: string, msg: string, retry: () => void) {
   mainStage.append(box);
 }
 
-function buildMediaCard(item: MediaItem): HTMLButtonElement {
+function buildMediaCard(item: MediaItem, fallbackPlaylistId = ''): HTMLButtonElement {
   const card = makeEl('button', `media-card ${item.kind === 'artist' ? 'artist' : ''}`);
+  const isSong = item.kind === 'song' && Boolean(item.videoId);
+  if (isSong) card.dataset.videoId = item.videoId;
   const wrap = makeEl('div', 'card-thumb-wrap');
   if (item.thumbnail) {
     const img = makeEl('img', 'card-thumb');
-    img.src = item.thumbnail;
+    img.src = isSong ? largeThumb(item.thumbnail) : item.thumbnail;
     img.loading = 'lazy';
     img.alt = '';
     wrap.append(img);
@@ -193,27 +244,27 @@ function buildMediaCard(item: MediaItem): HTMLButtonElement {
     fab.innerHTML = '<svg viewBox="0 0 16 16"><polygon points="4.5,3 4.5,13 13,8" fill="currentColor"/></svg>';
     fab.addEventListener('click', (e) => {
       e.stopPropagation();
-      void api.playMedia(item.videoId, item.playlistId);
+      void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId);
     });
     wrap.append(fab);
   }
+  if (isSong) wrap.append(buildEq('card-eq'));
 
   card.append(
     wrap,
     makeEl('div', 'card-title', item.title),
     makeEl('div', 'card-sub', item.subtitle || item.kind)
   );
-  card.addEventListener('click', () => openItem(item));
+  card.addEventListener('click', () => openItem(item, fallbackPlaylistId));
   return card;
 }
 
 function buildTrackRow(item: MediaItem, idx: number, fallbackPlaylistId = ''): HTMLButtonElement {
   const row = makeEl('button', 'track-row');
-  if (currentPlayback.videoId && item.videoId === currentPlayback.videoId) {
-    row.classList.add('playing');
-  }
+  if (item.videoId) row.dataset.videoId = item.videoId;
 
-  const idxEl = makeEl('span', 'track-idx', String(idx + 1));
+  const idxEl = makeEl('span', 'track-idx');
+  idxEl.append(makeEl('span', 'idx-num', String(idx + 1)), buildEq());
   const thumb = makeEl('img', 'track-thumb');
   if (item.thumbnail) thumb.src = item.thumbnail;
   thumb.loading = 'lazy';
@@ -237,24 +288,52 @@ function buildTrackRow(item: MediaItem, idx: number, fallbackPlaylistId = ''): H
   return row;
 }
 
-function renderShelves(container: HTMLElement, shelves: MediaShelf[], fallbackPlaylistId = '') {
+function renderShelves(
+  container: HTMLElement,
+  shelves: MediaShelf[],
+  fallbackPlaylistId = '',
+  trackLayout: TrackLayout = 'list'
+) {
   for (const shelf of shelves) {
     const sec = makeEl('section', 'shelf');
     const head = makeEl('div', 'shelf-head');
     head.append(makeEl('h2', 'shelf-title', shelf.title));
     sec.append(head);
 
-    if (shelf.layout === 'list') {
+    if (shelf.layout === 'list' && trackLayout === 'list') {
       const list = makeEl('div', 'track-list');
       shelf.items.forEach((item, i) => list.append(buildTrackRow(item, i, fallbackPlaylistId)));
       sec.append(list);
     } else {
       const grid = makeEl('div', 'card-grid');
-      shelf.items.forEach((item) => grid.append(buildMediaCard(item)));
+      shelf.items.forEach((item) => grid.append(buildMediaCard(item, fallbackPlaylistId)));
       sec.append(grid);
     }
     container.append(sec);
   }
+  refreshPlayingMarks();
+}
+
+function buildViewToggle(onChange: () => void): HTMLDivElement {
+  const wrap = makeEl('div', 'view-toggle');
+  wrap.setAttribute('role', 'group');
+  wrap.setAttribute('aria-label', 'Track layout');
+  for (const mode of ['list', 'grid'] as const) {
+    const btn = makeEl('button', `view-toggle-btn ${browseView === mode ? 'active' : ''}`);
+    btn.title = mode === 'list' ? 'List view' : 'Grid view';
+    btn.setAttribute('aria-pressed', String(browseView === mode));
+    btn.innerHTML = mode === 'list' ? LIST_SVG : GRID_SVG;
+    btn.addEventListener('click', () => {
+      if (browseView === mode) return;
+      browseView = mode;
+      try {
+        localStorage.setItem('ytm_browse_view', mode);
+      } catch (_) {}
+      onChange();
+    });
+    wrap.append(btn);
+  }
+  return wrap;
 }
 
 async function renderHomeOrExplore(kind: 'home' | 'explore', seq: number) {
@@ -263,7 +342,6 @@ async function renderHomeOrExplore(kind: 'home' | 'explore', seq: number) {
   try {
     const res = kind === 'home' ? await api.fetchHome() : await api.fetchExplore();
     if (seq !== renderSeq) return;
-    homeLoadedOnce = true;
     mainStage.replaceChildren();
 
     const hdr = makeEl('div', 'view-header');
@@ -400,10 +478,17 @@ async function renderLibrary(seq: number) {
 }
 
 async function renderBrowse(route: RouteEntry, seq: number) {
-  renderSkeleton(route.title || 'Collection');
+  const key = `${route.browseId || ''}|${route.params || ''}`;
+  // Switching list/grid re-renders from the last response instead of refetching.
+  const reuse = reuseBrowseOnce && lastBrowse?.key === key;
+  reuseBrowseOnce = false;
+  const scrollTop = mainStage.scrollTop;
+  if (!reuse) renderSkeleton(route.title || 'Collection');
   try {
-    const res = await api.fetchBrowse(route.browseId || '', route.params || '');
+    const res =
+      reuse && lastBrowse ? lastBrowse.res : await api.fetchBrowse(route.browseId || '', route.params || '');
     if (seq !== renderSeq) return;
+    lastBrowse = { key, res };
     mainStage.replaceChildren();
 
     const firstSong = res.shelves.flatMap((s) => s.items).find((i) => i.videoId);
@@ -454,11 +539,27 @@ async function renderBrowse(route: RouteEntry, seq: number) {
       mainStage.append(hdr);
     }
 
-    const fallbackListId = listId;
     if (res.shelves.length === 0) {
       mainStage.append(makeEl('div', 'empty-state', 'No items found.'));
     } else {
-      renderShelves(mainStage, res.shelves, fallbackListId);
+      if (res.shelves.some((s) => s.layout === 'list')) {
+        const toolbar = makeEl('div', 'browse-toolbar');
+        toolbar.append(
+          buildViewToggle(() => {
+            reuseBrowseOnce = true;
+            void renderCurrentRoute();
+          })
+        );
+        mainStage.append(toolbar);
+      }
+      renderShelves(mainStage, res.shelves, listId, browseView);
+    }
+
+    if (reuse) {
+      mainStage.scrollTop = scrollTop;
+    } else {
+      // Opening a collection that holds the current song: bring that song into view.
+      mainStage.querySelector('[data-video-id].playing')?.scrollIntoView({ block: 'center' });
     }
   } catch (err) {
     if (seq !== renderSeq) return;
@@ -543,8 +644,10 @@ async function renderNowPlayingStage(seq: number) {
       panelBody.replaceChildren(
         makeEl('div', 'empty-state', stageTab === 'queue' ? 'Loading Up Next...' : 'Loading lyrics...')
       );
+      const next = await api.fetchNext(currentPlayback.videoId, currentPlayback.playlistId);
+      // Cache only on success so a failed fetch never serves the previous song's queue.
+      cachedNext = next;
       cachedQueueKey = key;
-      cachedNext = await api.fetchNext(currentPlayback.videoId, currentPlayback.playlistId);
     }
     if (seq !== renderSeq) return;
     panelBody.replaceChildren();
@@ -571,6 +674,7 @@ async function renderNowPlayingStage(seq: number) {
           list.append(row);
         });
         panelBody.append(list);
+        refreshPlayingMarks();
       }
     } else {
       const lyricsId = cachedNext.lyricsBrowseId;
@@ -609,15 +713,37 @@ async function renderCurrentRoute() {
   else if (route.kind === 'stage') await renderNowPlayingStage(seq);
 }
 
+function buildSidebarPlaylist(
+  badge: HTMLElement,
+  title: string,
+  subtitle: string,
+  browseId: string,
+  playlistId: string
+): HTMLButtonElement {
+  const btn = makeEl('button', 'playlist-item');
+  btn.title = title;
+  btn.dataset.browse = browseId;
+  if (playlistId) btn.dataset.playlistId = playlistId;
+  const text = makeEl('span', 'pl-text');
+  text.append(makeEl('span', 'pl-name', title));
+  if (subtitle) text.append(makeEl('span', 'pl-sub', subtitle));
+  btn.append(badge, text, buildEq('pl-eq'));
+  return btn;
+}
+
 async function loadSidebarPlaylists() {
   try {
     const res = await api.fetchLibraryPlaylists();
     const items = res.shelves.flatMap((s) => s.items).filter((i) => i.browseId);
 
     sidebarPlaylists.replaceChildren();
-    const likedBtn = makeEl('button', 'playlist-item');
-    const likedBadge = makeEl('span', 'pl-badge liked', '♥');
-    likedBtn.append(likedBadge, makeEl('span', 'pl-name', 'Liked Music'));
+    const likedBtn = buildSidebarPlaylist(
+      makeEl('span', 'pl-badge liked', '♥'),
+      'Liked Music',
+      'Auto playlist',
+      'FEmusic_liked_videos',
+      'LM'
+    );
     likedBtn.addEventListener('click', () =>
       navigateTo({ kind: 'browse', browseId: 'FEmusic_liked_videos', title: 'Liked Music' })
     );
@@ -625,22 +751,30 @@ async function loadSidebarPlaylists() {
 
     for (const pl of items.slice(0, 30)) {
       if (pl.browseId === 'VLLM' || pl.browseId === 'FEmusic_liked_videos') continue;
-      const btn = makeEl('button', 'playlist-item');
       const badge = makeEl('span', 'pl-badge');
       if (pl.thumbnail) {
         const img = makeEl('img');
         img.src = pl.thumbnail;
         img.alt = '';
+        img.loading = 'lazy';
         badge.append(img);
       } else {
         badge.textContent = '♪';
       }
-      btn.append(badge, makeEl('span', 'pl-name', pl.title));
+      const btn = buildSidebarPlaylist(
+        badge,
+        pl.title,
+        pl.subtitle,
+        pl.browseId,
+        pl.browseId.startsWith('VL') ? pl.browseId.slice(2) : ''
+      );
       btn.addEventListener('click', () =>
         navigateTo({ kind: 'browse', browseId: pl.browseId, params: pl.params, title: pl.title })
       );
       sidebarPlaylists.append(btn);
     }
+    updateNavUI();
+    refreshPlayingMarks();
   } catch (_) {
     // Retry on next auth/refresh
   }
@@ -650,11 +784,16 @@ function renderPlayback(pb: PlaybackState) {
   const prevReady = currentPlayback.isReady;
   const prevSignedIn = currentPlayback.isSignedIn;
   const prevVideo = currentPlayback.videoId;
+  const marksChanged =
+    pb.videoId !== prevVideo ||
+    pb.playlistId !== currentPlayback.playlistId ||
+    pb.isPlaying !== currentPlayback.isPlaying;
   currentPlayback = pb;
+  if (marksChanged) refreshPlayingMarks();
 
-  // Dynamic ambient artwork tint
+  // Dynamic ambient artwork tint (JSON.stringify quotes and escapes the URL for CSS)
   if (pb.artwork) {
-    ambientBg.style.backgroundImage = `url("${pb.artwork}")`;
+    ambientBg.style.backgroundImage = `url(${JSON.stringify(pb.artwork)})`;
     ambientBg.style.opacity = '0.52';
   } else {
     ambientBg.style.backgroundImage = '';
@@ -699,7 +838,7 @@ function renderPlayback(pb: PlaybackState) {
   pbLike.classList.toggle('active', pb.isLiked);
   pbRepeat.classList.toggle('active', pb.repeat !== 'off');
   pbMute.classList.toggle('active', pb.isMuted);
-  pbVolSlider.value = String(pb.isMuted ? 0 : Math.round(pb.volume * 100));
+  if (!volDragging) pbVolSlider.value = String(pb.isMuted ? 0 : Math.round(pb.volume * 100));
 
   const pct = pb.duration > 0 ? Math.min(100, Math.max(0, (pb.currentTime / pb.duration) * 100)) : 0;
   pbSeekFill.style.width = `${pct}%`;
@@ -713,7 +852,7 @@ function renderPlayback(pb: PlaybackState) {
     miniArt.src = pb.artwork;
     miniArt.classList.remove('hidden');
     miniArtFallback.classList.add('hidden');
-    miniBackdrop.style.backgroundImage = `url("${pb.artwork}")`;
+    miniBackdrop.style.backgroundImage = `url(${JSON.stringify(pb.artwork)})`;
   } else {
     miniArt.classList.add('hidden');
     miniArtFallback.classList.remove('hidden');
@@ -724,8 +863,9 @@ function renderPlayback(pb: PlaybackState) {
   miniProgressFill.style.width = `${pct}%`;
   miniTime.textContent = `${formatTime(pb.currentTime)} / ${formatTime(pb.duration)}`;
 
-  // Trigger initial fetch once ytm hydrates, or refresh when user signs in
-  if (pb.isReady && (!homeLoadedOnce || (pb.isSignedIn && !prevSignedIn))) {
+  // Load once ytm becomes ready, and refresh when the user signs in. Only on those
+  // transitions: playback events arrive every second or two.
+  if (pb.isReady && (!prevReady || (pb.isSignedIn && !prevSignedIn))) {
     if (currentRoute().kind === 'home' || currentRoute().kind === 'library') {
       void renderCurrentRoute();
     }
@@ -791,7 +931,7 @@ sidebarPlaylists
   const resizer = el<HTMLDivElement>('sidebar-resizer');
   const MIN_W = 180;
   const MAX_W = 460;
-  const DEFAULT_W = 236;
+  const DEFAULT_W = 260;
   const applyWidth = (w: number, save = false) => {
     const clamped = Math.round(Math.min(MAX_W, Math.max(MIN_W, w)));
     document.documentElement.style.setProperty('--sidebar-width', `${clamped}px`);
@@ -876,6 +1016,12 @@ pbSeekWrap.addEventListener('click', (e) => {
 });
 
 pbMute.addEventListener('click', () => void api.setVolume(undefined, !currentPlayback.isMuted));
+// Don't let playback updates move the thumb while the user drags it.
+pbVolSlider.addEventListener('pointerdown', () => (volDragging = true));
+const endVolDrag = () => (volDragging = false);
+window.addEventListener('pointerup', endVolDrag);
+window.addEventListener('pointercancel', endVolDrag);
+pbVolSlider.addEventListener('change', endVolDrag);
 pbVolSlider.addEventListener('input', () => {
   const val = Number(pbVolSlider.value) / 100;
   void api.setVolume(val, val === 0);
@@ -933,23 +1079,15 @@ window.addEventListener('keydown', (e) => {
 
 async function init() {
   await initRpcBridge();
-  await listen<ShellState>('shell-state', (e) => renderShellState(e.payload));
-  await listen<PlaybackState>('playback-updated', (e) => renderPlayback(e.payload));
+  await listenRelay<ShellState>('shell-state', renderShellState);
+  await listenRelay<PlaybackState>('playback-updated', renderPlayback);
 
   updateNavUI();
   renderSkeleton('Listen Now', 'Connecting to YouTube Music...');
 
-  const initial = await api.getShellState();
-  renderShellState(initial);
-
-  // If ytm is already ready on startup, load Home immediately
-  if (initial.playback.isReady) {
-    void renderCurrentRoute();
-    if (initial.playback.isSignedIn) {
-      playlistsLoadedForAuth = true;
-      void loadSidebarPlaylists();
-    }
-  }
+  // renderPlayback sees the not-ready -> ready transition here and loads Home and
+  // the sidebar playlists if ytm is already up.
+  renderShellState(await api.getShellState());
 }
 
 init().catch((err) => console.error('App init failed:', err));

@@ -1,4 +1,10 @@
-use std::sync::Mutex;
+use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
+    path::PathBuf,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -75,6 +81,69 @@ pub struct ShellStatePayload {
 
 pub struct AppState {
     inner: Mutex<InnerState>,
+    /// Secret attached to every event Rust relays to the chrome webview. The ytm page can
+    /// emit events but cannot listen, so it never sees this token and cannot forge relays.
+    relay_token: String,
+}
+
+/// Envelope for events sent to the chrome webview; chrome drops any without the token.
+#[derive(Clone, Serialize)]
+struct Relay<T: Serialize + Clone> {
+    token: String,
+    data: T,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedSettings {
+    close_to_tray: bool,
+    minimize_ads: bool,
+}
+
+fn make_relay_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (0..2u64)
+        .map(|i| {
+            // RandomState is seeded from OS randomness.
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(nanos ^ i);
+            format!("{:016x}", h.finish())
+        })
+        .collect()
+}
+
+fn settings_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("settings.json"))
+}
+
+fn load_settings(app: &AppHandle, state: &AppState) {
+    let Some(path) = settings_path(app) else { return };
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    if let Ok(saved) = serde_json::from_str::<PersistedSettings>(&text) {
+        let mut inner = state.inner.lock().unwrap();
+        inner.close_to_tray = saved.close_to_tray;
+        inner.minimize_ads = saved.minimize_ads;
+    }
+}
+
+fn save_settings(app: &AppHandle, settings: &PersistedSettings) {
+    let Some(path) = settings_path(app) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn emit_to_chrome<T: Serialize + Clone>(app: &AppHandle, event: &str, data: T) {
+    if let Some(chrome) = app.get_webview("chrome") {
+        let token = app.state::<AppState>().relay_token.clone();
+        let _ = chrome.emit(event, Relay { token, data });
+    }
 }
 
 struct InnerState {
@@ -85,6 +154,9 @@ struct InnerState {
     close_to_tray: bool,
     minimize_ads: bool,
     auto_return_from_auth: bool,
+    /// Set once the ytm webview has loaded a non-YTM page during an auth flow, so playback
+    /// events from the old, still-signed-in YTM page cannot end the flow early.
+    auth_left_ytm: bool,
     saved_normal_size: (f64, f64),
     playback: PlaybackState,
 }
@@ -100,9 +172,11 @@ impl Default for AppState {
                 close_to_tray: true,
                 minimize_ads: true,
                 auto_return_from_auth: false,
+                auth_left_ytm: false,
                 saved_normal_size: (1280.0, 840.0),
                 playback: PlaybackState::default(),
             }),
+            relay_token: make_relay_token(),
         }
     }
 }
@@ -149,9 +223,7 @@ fn get_shell_payload(app: &AppHandle, state: &AppState) -> ShellStatePayload {
 
 fn emit_shell_state(app: &AppHandle, state: &AppState) {
     let payload = get_shell_payload(app, state);
-    if let Some(chrome) = app.get_webview("chrome") {
-        let _ = chrome.emit("shell-state", payload);
-    }
+    emit_to_chrome(app, "shell-state", payload);
 }
 
 fn sync_webview_bounds(window: &Window, mode: ViewMode) {
@@ -277,6 +349,26 @@ fn apply_view_mode(app: &AppHandle, state: &AppState, next_mode: ViewMode) -> Re
     Ok(())
 }
 
+fn toggle_mini(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let current = state.inner.lock().unwrap().mode;
+    let next = if current == ViewMode::MiniPlayer {
+        ViewMode::Normal
+    } else {
+        ViewMode::MiniPlayer
+    };
+    apply_view_mode(app, state, next)
+}
+
+fn start_auth_flow(app: &AppHandle, state: &AppState, ytm: &Webview, url: &str) -> Result<(), String> {
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.auto_return_from_auth = true;
+        inner.auth_left_ytm = false;
+    }
+    let _ = ytm.eval(&format!("window.location.href = '{url}';"));
+    apply_view_mode(app, state, ViewMode::AuthWeb)
+}
+
 fn run_ytm_player_action(app: &AppHandle, action: &str) {
     let Some(ytm) = app.get_webview("ytm") else {
         return;
@@ -326,6 +418,12 @@ fn run_ytm_player_action(app: &AppHandle, action: &str) {
 }
 
 #[tauri::command]
+fn get_relay_token(webview: Webview, state: State<AppState>) -> Result<String, String> {
+    ensure_chrome(&webview)?;
+    Ok(state.relay_token.clone())
+}
+
+#[tauri::command]
 fn get_shell_state(app: AppHandle, webview: Webview, state: State<AppState>) -> Result<ShellStatePayload, String> {
     ensure_chrome(&webview)?;
     Ok(get_shell_payload(&app, &state))
@@ -363,22 +461,8 @@ fn nav_action(
     let ytm = app.get_webview("ytm").ok_or("ytm webview missing")?;
 
     match action.as_str() {
-        "signin" => {
-            {
-                let mut inner = state.inner.lock().unwrap();
-                inner.auto_return_from_auth = true;
-            }
-            let _ = ytm.eval(&format!("window.location.href = '{}';", GOOGLE_LOGIN_URL));
-            apply_view_mode(&app, &state, ViewMode::AuthWeb)?;
-        }
-        "switch_account" => {
-            {
-                let mut inner = state.inner.lock().unwrap();
-                inner.auto_return_from_auth = true;
-            }
-            let _ = ytm.eval(&format!("window.location.href = '{}';", GOOGLE_SWITCH_URL));
-            apply_view_mode(&app, &state, ViewMode::AuthWeb)?;
-        }
+        "signin" => start_auth_flow(&app, &state, &ytm, GOOGLE_LOGIN_URL)?,
+        "switch_account" => start_auth_flow(&app, &state, &ytm, GOOGLE_SWITCH_URL)?,
         "open_web" => {
             {
                 let mut inner = state.inner.lock().unwrap();
@@ -452,13 +536,7 @@ fn set_volume(
 #[tauri::command]
 fn toggle_mini_player(app: AppHandle, webview: Webview, state: State<AppState>) -> Result<(), String> {
     ensure_chrome(&webview)?;
-    let current = state.inner.lock().unwrap().mode;
-    let next = if current == ViewMode::MiniPlayer {
-        ViewMode::Normal
-    } else {
-        ViewMode::MiniPlayer
-    };
-    apply_view_mode(&app, &state, next)
+    toggle_mini(&app, &state)
 }
 
 #[tauri::command]
@@ -516,7 +594,7 @@ fn update_settings(
     minimize_ads: Option<bool>,
 ) -> Result<(), String> {
     ensure_chrome(&webview)?;
-    let ads_val = {
+    let saved = {
         let mut inner = state.inner.lock().unwrap();
         if let Some(v) = close_to_tray {
             inner.close_to_tray = v;
@@ -524,8 +602,13 @@ fn update_settings(
         if let Some(v) = minimize_ads {
             inner.minimize_ads = v;
         }
-        inner.minimize_ads
+        PersistedSettings {
+            close_to_tray: inner.close_to_tray,
+            minimize_ads: inner.minimize_ads,
+        }
     };
+    save_settings(&app, &saved);
+    let ads_val = saved.minimize_ads;
     if minimize_ads.is_some() {
         if let Some(ytm) = app.get_webview("ytm") {
             let _ = ytm.eval(&format!(
@@ -598,14 +681,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "show" => show_and_focus_main(app),
             "mini" => {
                 show_and_focus_main(app);
-                let state = app.state::<AppState>();
-                let current = state.inner.lock().unwrap().mode;
-                let next = if current == ViewMode::MiniPlayer {
-                    ViewMode::Normal
-                } else {
-                    ViewMode::MiniPlayer
-                };
-                let _ = apply_view_mode(app, &state, next);
+                let _ = toggle_mini(app, &app.state::<AppState>());
             }
             "play_pause" => run_ytm_player_action(app, "play_pause"),
             "next" => run_ytm_player_action(app, "next"),
@@ -638,6 +714,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
+            get_relay_token,
             get_shell_state,
             ytm_rpc,
             nav_action,
@@ -652,16 +729,19 @@ pub fn run() {
             window_action,
         ])
         .setup(|app| {
+            load_settings(app.handle(), &app.state::<AppState>());
+
             let app_for_playback = app.handle().clone();
             app.listen("ytm-playback", move |event| {
                 if let Ok(mut sanitized) = serde_json::from_str::<PlaybackState>(event.payload()) {
                     sanitized.title = sanitized.title.chars().take(160).collect();
                     sanitized.artist = sanitized.artist.chars().take(160).collect();
-                    sanitized.artwork = sanitized.artwork.chars().take(512).collect();
-                    if !sanitized.avatar_url.starts_with("https://") {
-                        sanitized.avatar_url.clear();
-                    } else {
-                        sanitized.avatar_url = sanitized.avatar_url.chars().take(512).collect();
+                    for url in [&mut sanitized.artwork, &mut sanitized.avatar_url] {
+                        if url.starts_with("https://") {
+                            *url = url.chars().take(512).collect();
+                        } else {
+                            url.clear();
+                        }
                     }
 
                     let app_state = app_for_playback.state::<AppState>();
@@ -670,14 +750,15 @@ pub fn run() {
                         inner.playback = sanitized.clone();
                         inner.mode == ViewMode::AuthWeb
                             && inner.auto_return_from_auth
+                            && inner.auth_left_ytm
                             && sanitized.is_signed_in
                             && sanitized.is_ready
                     };
 
                     if should_auto_return {
                         let _ = apply_view_mode(&app_for_playback, &app_state, ViewMode::Normal);
-                    } else if let Some(chrome) = app_for_playback.get_webview("chrome") {
-                        let _ = chrome.emit("playback-updated", sanitized);
+                    } else {
+                        emit_to_chrome(&app_for_playback, "playback-updated", sanitized);
                     }
                 }
             });
@@ -685,22 +766,13 @@ pub fn run() {
             let app_for_resp = app.handle().clone();
             app.listen("ytm-rpc-res", move |event| {
                 if let Ok(payload) = serde_json::from_str::<JsonValue>(event.payload()) {
-                    if let Some(chrome) = app_for_resp.get_webview("chrome") {
-                        let _ = chrome.emit("ytm-response", payload);
-                    }
+                    emit_to_chrome(&app_for_resp, "ytm-response", payload);
                 }
             });
 
             let app_for_mini = app.handle().clone();
             app.listen("ytm-toggle-mini", move |_| {
-                let state = app_for_mini.state::<AppState>();
-                let current = state.inner.lock().unwrap().mode;
-                let next = if current == ViewMode::MiniPlayer {
-                    ViewMode::Normal
-                } else {
-                    ViewMode::MiniPlayer
-                };
-                let _ = apply_view_mode(&app_for_mini, &state, next);
+                let _ = toggle_mini(&app_for_mini, &app_for_mini.state::<AppState>());
             });
 
             let initial_w = 1280.0;
@@ -745,6 +817,10 @@ pub fn run() {
                 .on_page_load(move |_wv, payload| {
                     if matches!(payload.event(), PageLoadEvent::Finished) {
                         let host = payload.url().host_str().unwrap_or_default();
+                        if host != "music.youtube.com" {
+                            let state = app_for_load.state::<AppState>();
+                            state.inner.lock().unwrap().auth_left_ytm = true;
+                        }
                         if host == "consent.youtube.com" || host == "consent.google.com" {
                             let state = app_for_load.state::<AppState>();
                             {
@@ -762,6 +838,11 @@ pub fn run() {
                     }
                 })
                 .on_new_window(move |url, _features| {
+                    // Only web links leave the app; never hand file:, ms-*: or other
+                    // protocol handlers from a web page to the Windows shell.
+                    if !matches!(url.scheme(), "https" | "http") {
+                        return NewWindowResponse::Deny;
+                    }
                     if let Some(host) = url.host_str() {
                         if is_allowed_auth_or_ytm_host(host) {
                             return NewWindowResponse::Allow;

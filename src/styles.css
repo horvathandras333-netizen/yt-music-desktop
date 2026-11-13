@@ -144,7 +144,7 @@ body,
 
 /* Left Fluent Mica Sidebar */
 .sidebar {
-  width: var(--sidebar-width, 236px);
+  width: var(--sidebar-width, 260px);
   min-width: 180px;
   max-width: 460px;
   flex-shrink: 0;
@@ -323,17 +323,17 @@ body,
 }
 
 .playlist-item {
-  height: 32px;
-  padding: 0 10px;
+  min-height: 50px;
+  padding: 6px 10px;
   border: none;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: 12.5px;
+  font-size: 13.5px;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 11px;
   cursor: pointer;
   text-align: left;
   transition: background 110ms ease, color 110ms ease;
@@ -344,15 +344,24 @@ body,
   color: var(--text-primary);
 }
 
+.playlist-item.active {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+}
+
+.playlist-item.now-playing .pl-name {
+  color: #ff6e80;
+}
+
 .pl-badge {
-  width: 20px;
-  height: 20px;
-  border-radius: 4px;
+  width: 38px;
+  height: 38px;
+  border-radius: 6px;
   background: rgba(255, 255, 255, 0.08);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
+  font-size: 15px;
   flex-shrink: 0;
   overflow: hidden;
 }
@@ -368,10 +377,86 @@ body,
   object-fit: cover;
 }
 
+.pl-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .pl-name {
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pl-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* "Now playing" equalizer bars: hidden until their item is the playing one */
+.eq {
+  display: none;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  width: 14px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.eq i {
+  width: 3px;
+  height: 100%;
+  border-radius: 1px;
+  background: #ff6e80;
+  transform-origin: bottom;
+  animation: eq-bounce 0.9s ease-in-out infinite;
+}
+
+.eq i:nth-child(2) {
+  animation-delay: -0.3s;
+}
+
+.eq i:nth-child(3) {
+  animation-delay: -0.6s;
+}
+
+.paused .eq i {
+  animation-play-state: paused;
+}
+
+@keyframes eq-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.3);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eq i {
+    animation: none;
+    transform: scaleY(0.7);
+  }
+}
+
+.playlist-item.now-playing .pl-eq,
+.track-row.playing .eq,
+.media-card.playing .card-eq {
+  display: inline-flex;
+}
+
+.track-row.playing .idx-num {
+  display: none;
 }
 
 .sidebar-footer {
@@ -867,6 +952,9 @@ body,
 }
 
 .track-idx {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   font-size: 12px;
   color: var(--text-muted);
   text-align: center;
@@ -876,6 +964,75 @@ body,
 .track-row.playing .track-idx {
   color: #ff6e80;
   font-weight: 700;
+}
+
+.track-row.playing .track-title {
+  color: #ff6e80;
+}
+
+.media-card.playing {
+  border-color: rgba(255, 45, 70, 0.45);
+  background: rgba(255, 45, 70, 0.1);
+}
+
+.media-card.playing .card-title {
+  color: #ff6e80;
+}
+
+.card-eq {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  width: 26px;
+  height: 22px;
+  padding: 5px 6px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.browse-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0 0 12px;
+}
+
+.view-toggle {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.view-toggle-btn {
+  width: 32px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.view-toggle-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.view-toggle-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.view-toggle-btn.active {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
 }
 
 .track-thumb {
