@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>YouTube Music</title>
+  </head>
+  <body>
+    <div id="app" data-mode="normal">
+      <!-- Dynamic ambient artwork backdrop -->
+      <div class="ambient-bg" id="ambient-bg"></div>
+      <div class="ambient-overlay"></div>
+
+      <!-- Auth / WebView Mode Header (only visible when mode === 'auth_web') -->
+      <header class="auth-bar" id="auth-bar" data-tauri-drag-region>
+        <div class="auth-bar-left">
+          <button class="fluent-btn small" id="btn-auth-back">← Back to App</button>
+          <span class="auth-bar-hint" data-tauri-drag-region>Google Account — returns automatically once signed in</span>
+        </div>
+        <div class="auth-bar-right">
+          <button class="fluent-btn primary small" id="btn-auth-done">Done</button>
+          <div class="caption-controls compact">
+            <button class="caption-btn" data-win="minimize" title="Minimize">
+              <svg viewBox="0 0 12 12"><path d="M2 6h8" /></svg>
+            </button>
+            <button class="caption-btn" data-win="maximize" title="Maximize">
+              <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" /></svg>
+            </button>
+            <button class="caption-btn close" data-win="close" title="Close">
+              <svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7" /></svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Main Original App Shell (mode === 'normal') -->
+      <div class="shell-layout" id="shell-layout">
+        <!-- Left Fluent Mica Navigation Rail -->
+        <aside class="sidebar">
+          <div class="sidebar-top" data-tauri-drag-region>
+            <div class="brand" data-tauri-drag-region>
+              <div class="brand-glyph" data-tauri-drag-region>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10.5" fill="#ff2d46" />
+                  <circle cx="12" cy="12" r="6.6" fill="none" stroke="#ffffff" stroke-width="1.35" stroke-opacity="0.92" />
+                  <polygon points="10.2,8.8 10.2,15.2 15.6,12" fill="#ffffff" />
+                </svg>
+              </div>
+              <div class="brand-copy" data-tauri-drag-region>
+                <span class="brand-title" data-tauri-drag-region>YouTube Music</span>
+                <span class="brand-sub" data-tauri-drag-region>Fluent Desktop</span>
+              </div>
+            </div>
+          </div>
+
+          <nav class="nav-list" aria-label="Main navigation">
+            <button class="nav-item active" data-route="home">
+              <svg viewBox="0 0 16 16"><path d="M2.5 7.5 8 2.8l5.5 4.7V13a1 1 0 0 1-1 1h-3v-3.5h-3V14h-3a1 1 0 0 1-1-1V7.5Z" /></svg>
+              <span>Home</span>
+            </button>
+            <button class="nav-item" data-route="explore">
+              <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" /><polygon points="10.2,5.8 8.9,9.1 5.8,10.2 7.1,6.9" /></svg>
+              <span>Explore</span>
+            </button>
+            <button class="nav-item" data-route="library">
+              <svg viewBox="0 0 16 16"><path d="M3 3.5v9M6.5 3.5v9M10 3.8l3.2 8.4" /></svg>
+              <span>Library</span>
+            </button>
+            <button class="nav-item" data-route="stage">
+              <svg viewBox="0 0 16 16"><rect x="2.2" y="3" width="11.6" height="10" rx="2" /><circle cx="6.2" cy="8" r="1.8" /><path d="M9.5 6.5h2.5M9.5 9.5h2.5" /></svg>
+              <span>Now Playing</span>
+            </button>
+          </nav>
+
+          <div class="sidebar-divider"></div>
+
+          <div class="sidebar-section-label">
+            <span>Playlists</span>
+            <button class="mini-link-btn" id="btn-refresh-playlists" title="Refresh playlists">↻</button>
+          </div>
+          <div class="playlist-scroll" id="sidebar-playlists">
+            <button class="playlist-item" data-browse="FEmusic_liked_videos">
+              <span class="pl-badge liked">♥</span>
+              <span class="pl-name">Liked Music</span>
+            </button>
+          </div>
+
+          <div class="sidebar-footer">
+            <button class="account-card" id="btn-sidebar-account" title="Google Account">
+              <img class="account-avatar hidden" id="sidebar-avatar" alt="" />
+              <div class="account-placeholder" id="sidebar-avatar-placeholder">G</div>
+              <div class="account-meta">
+                <div class="account-name" id="sidebar-account-title">Sign in</div>
+                <div class="account-sub" id="sidebar-account-sub">Connect Google Account</div>
+              </div>
+            </button>
+            <button class="icon-btn" id="btn-settings" title="Settings">
+              <svg viewBox="0 0 16 16">
+                <circle cx="8" cy="8" r="2.2" />
+                <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+              </svg>
+            </button>
+          </div>
+        </aside>
+        <div
+          class="sidebar-resizer"
+          id="sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          title="Drag to resize sidebar • Double-click to reset"
+        ></div>
+
+        <!-- Right Content Workspace -->
+        <div class="workspace">
+          <!-- Top Glass Titlebar -->
+          <header class="topbar" data-tauri-drag-region>
+            <div class="topbar-nav">
+              <button class="icon-btn" id="btn-hist-back" title="Back" disabled>
+                <svg viewBox="0 0 16 16"><path d="M10.5 3.2 5.7 8l4.8 4.8" /></svg>
+              </button>
+              <button class="icon-btn" id="btn-hist-fwd" title="Forward" disabled>
+                <svg viewBox="0 0 16 16"><path d="M5.5 3.2 10.3 8l-4.8 4.8" /></svg>
+              </button>
+            </div>
+
+            <form class="search-form" id="search-form">
+              <svg class="search-icon" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
+              <input
+                type="search"
+                id="search-input"
+                placeholder="Search songs, artists, albums, playlists..."
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <kbd>Ctrl+K</kbd>
+            </form>
+
+            <div class="topbar-actions" data-tauri-drag-region>
+              <button class="icon-btn" id="btn-open-web" title="Open YouTube Music Web View">
+                <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" /><path d="M2.8 8h10.4M8 2.5a8.5 8.5 0 0 1 0 11M8 2.5a8.5 8.5 0 0 0 0 11" /></svg>
+              </button>
+              <button class="icon-btn" id="btn-mini" title="Mini-Player (Ctrl+M)">
+                <svg viewBox="0 0 16 16">
+                  <rect x="2" y="3" width="12" height="10" rx="1.8" />
+                  <rect x="7.5" y="7.5" width="5" height="4" rx="0.9" fill="currentColor" stroke="none" />
+                </svg>
+              </button>
+              <button class="icon-btn" id="btn-pin" title="Always on top">
+                <svg viewBox="0 0 16 16"><path d="M9.8 2.5 13.5 6.2l-2.3 1-.7 2.8-1.4 1.4-2.2-2.2-3.4 3.3-.6-.6 3.3-3.4-2.2-2.2L5.4 5l2.8-.7 1.6-1.8Z" /></svg>
+              </button>
+              <div class="caption-controls">
+                <button class="caption-btn" data-win="minimize" title="Minimize">
+                  <svg viewBox="0 0 12 12"><path d="M2 6h8" /></svg>
+                </button>
+                <button class="caption-btn" data-win="maximize" title="Maximize">
+                  <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" /></svg>
+                </button>
+                <button class="caption-btn close" data-win="close" title="Close">
+                  <svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7" /></svg>
+                </button>
+              </div>
+            </div>
+          </header>
+
+          <!-- Dynamic View Canvas -->
+          <main class="stage-scroll" id="main-stage"></main>
+
+          <!-- Floating Bottom Spatial Glass Player Bar -->
+          <footer class="player-bar">
+            <div class="pb-left">
+              <button class="pb-art-btn" id="pb-open-stage" title="Open Now Playing">
+                <img class="pb-art hidden" id="pb-art" alt="" />
+                <div class="pb-art-placeholder" id="pb-art-placeholder">
+                  <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#ff2d46" /><polygon points="10,8.5 10,15.5 16,12" fill="#fff" /></svg>
+                </div>
+              </button>
+              <div class="pb-meta">
+                <div class="pb-title" id="pb-title">Ready to play</div>
+                <div class="pb-artist" id="pb-artist">Choose a track from Home, Search, or Library</div>
+              </div>
+              <button class="icon-btn" id="pb-like" title="Like track">
+                <svg viewBox="0 0 16 16"><path d="M5.5 7.5V13H3.2a.7.7 0 0 1-.7-.7V8.2a.7.7 0 0 1 .7-.7h2.3Zm0 0 2-4.4a1.1 1.1 0 0 1 2 .5v2.4h2.6a1.1 1.1 0 0 1 1.1 1.3l-.7 4.2a1.2 1.2 0 0 1-1.2 1H5.5" /></svg>
+              </button>
+            </div>
+
+            <div class="pb-center">
+              <div class="pb-transport">
+                <button class="icon-btn" id="pb-shuffle" title="Shuffle">
+                  <svg viewBox="0 0 16 16"><path d="M2 4.5h2.4l5.2 7H14M12 9.5l2 2-2 2M2 11.5h2.4l1.5-2M9.9 4.5H14M12 2.5l2 2-2 2" /></svg>
+                </button>
+                <button class="icon-btn" id="pb-prev" title="Previous">
+                  <svg viewBox="0 0 16 16"><path d="M3.5 3.5v9M12.5 3.8 6.2 8l6.3 4.2V3.8Z" fill="currentColor" /></svg>
+                </button>
+                <button class="pb-play-btn" id="pb-play" title="Play / Pause">
+                  <svg id="pb-play-icon" viewBox="0 0 16 16"><polygon points="4.5,3 4.5,13 13,8" fill="currentColor" stroke="none" /></svg>
+                </button>
+                <button class="icon-btn" id="pb-next" title="Next">
+                  <svg viewBox="0 0 16 16"><path d="M12.5 3.5v9M3.5 3.8 9.8 8l-6.3 4.2V3.8Z" fill="currentColor" /></svg>
+                </button>
+                <button class="icon-btn" id="pb-repeat" title="Repeat">
+                  <svg viewBox="0 0 16 16"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h7.5M11 2l2 2-2 2M13 9.5A2.5 2.5 0 0 1 10.5 12H3M5 10l-2 2 2 2" /></svg>
+                </button>
+              </div>
+              <div class="pb-progress-row">
+                <span class="pb-time" id="pb-cur">0:00</span>
+                <div class="pb-seek-wrap" id="pb-seek-wrap">
+                  <div class="pb-seek-track">
+                    <div class="pb-seek-fill" id="pb-seek-fill"></div>
+                  </div>
+                </div>
+                <span class="pb-time" id="pb-dur">0:00</span>
+              </div>
+            </div>
+
+            <div class="pb-right">
+              <button class="icon-btn" id="pb-queue-btn" title="Up Next & Lyrics">
+                <svg viewBox="0 0 16 16"><path d="M2.5 4.5h11M2.5 8h8M2.5 11.5h6M11.5 9.5v4l3-2-3-2Z" /></svg>
+              </button>
+              <button class="icon-btn" id="pb-mute" title="Mute / Unmute">
+                <svg id="pb-vol-icon" viewBox="0 0 16 16"><path d="M2.5 6.5H5l3.5-3v9L5 9.5H2.5v-3Z" /><path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.8 3.8a6 6 0 0 1 0 8.4" /></svg>
+              </button>
+              <input type="range" class="vol-slider" id="pb-vol-slider" min="0" max="100" value="100" title="Volume" />
+            </div>
+          </footer>
+        </div>
+      </div>
+
+      <!-- Settings View (mode === 'settings') -->
+      <main class="settings-view" id="settings-view">
+        <div class="settings-topbar" data-tauri-drag-region>
+          <span>Settings</span>
+          <div class="caption-controls">
+            <button class="caption-btn" data-win="minimize" title="Minimize">
+              <svg viewBox="0 0 12 12"><path d="M2 6h8" /></svg>
+            </button>
+            <button class="caption-btn" data-win="maximize" title="Maximize">
+              <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" /></svg>
+            </button>
+            <button class="caption-btn close" data-win="close" title="Close">
+              <svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7" /></svg>
+            </button>
+          </div>
+        </div>
+        <div class="settings-scroll">
+          <div class="settings-card">
+            <div class="settings-header">
+              <div>
+                <h1>Settings</h1>
+                <p>YouTube Music Windows 11 Fluent Client</p>
+              </div>
+              <button class="fluent-btn primary" id="btn-settings-back">Back to Music</button>
+            </div>
+
+            <section class="settings-section">
+              <h2>Google Account</h2>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title" id="settings-auth-status">Account session</div>
+                  <div class="setting-desc">Sign in or switch your Google Account via WebView2. Session persists across launches.</div>
+                </div>
+                <div class="setting-actions">
+                  <button class="fluent-btn" id="btn-settings-signin">Sign in</button>
+                  <button class="fluent-btn" id="btn-settings-switch">Switch account</button>
+                  <button class="fluent-btn" id="btn-settings-web">Open Web View</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section">
+              <h2>Window & Playback</h2>
+              <label class="setting-row clickable">
+                <div>
+                  <div class="setting-title">Close button minimizes to tray</div>
+                  <div class="setting-desc">Keep music playing in the background notification area when closing the window.</div>
+                </div>
+                <input type="checkbox" class="fluent-toggle" id="toggle-tray" checked />
+              </label>
+
+              <label class="setting-row clickable">
+                <div>
+                  <div class="setting-title">Always on top</div>
+                  <div class="setting-desc">Keep the window pinned above other apps.</div>
+                </div>
+                <input type="checkbox" class="fluent-toggle" id="toggle-aot" />
+              </label>
+
+              <label class="setting-row clickable">
+                <div>
+                  <div class="setting-title">Minimize ads</div>
+                  <div class="setting-desc">Strip ad slots when possible, plus auto-mute and skip any ads that still play.</div>
+                </div>
+                <input type="checkbox" class="fluent-toggle" id="toggle-ads" checked />
+              </label>
+            </section>
+
+            <section class="settings-section">
+              <h2>Shortcuts</h2>
+              <div class="shortcut-grid">
+                <div class="shortcut-item"><span>Search</span><kbd>Ctrl+K</kbd></div>
+                <div class="shortcut-item"><span>Mini-Player</span><kbd>Ctrl+M</kbd></div>
+                <div class="shortcut-item"><span>Play / Pause</span><kbd>Space</kbd></div>
+                <div class="shortcut-item"><span>Media Keys</span><kbd>Windows SMTC</kbd></div>
+              </div>
+            </section>
+
+            <div class="settings-footer">
+              <button class="fluent-btn danger" id="btn-quit">Quit Application</button>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- Mini-Player View (mode === 'mini_player') -->
+      <section class="mini-view" id="mini-view" data-tauri-drag-region>
+        <div class="mini-backdrop" id="mini-backdrop"></div>
+        <div class="mini-scrim" data-tauri-drag-region></div>
+
+        <div class="mini-content" data-tauri-drag-region>
+          <div class="mini-top-bar" data-tauri-drag-region>
+            <span class="mini-badge" data-tauri-drag-region>YouTube Music</span>
+            <div class="mini-win-actions">
+              <button class="mini-icon-btn" id="mini-pin" title="Always on top">
+                <svg viewBox="0 0 16 16"><path d="M9.8 2.5 13.5 6.2l-2.3 1-.7 2.8-1.4 1.4-2.2-2.2-3.4 3.3-.6-.6 3.3-3.4-2.2-2.2L5.4 5l2.8-.7 1.6-1.8Z" /></svg>
+              </button>
+              <button class="mini-icon-btn" id="mini-expand" title="Expand (Ctrl+M)">
+                <svg viewBox="0 0 16 16"><path d="M6 2.5H2.5V6M10 2.5h3.5V6M6 13.5H2.5V10M10 13.5h3.5V10" /></svg>
+              </button>
+              <button class="mini-icon-btn close" id="mini-close" title="Close">
+                <svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7" /></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="mini-main" data-tauri-drag-region>
+            <div class="mini-art-wrap">
+              <img id="mini-art" class="mini-art hidden" alt="" />
+              <div class="mini-art-fallback" id="mini-art-fallback">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#ff2d46" /><polygon points="10,8.5 10,15.5 16,12" fill="#fff" /></svg>
+              </div>
+            </div>
+
+            <div class="mini-meta" data-tauri-drag-region>
+              <div class="mini-title" id="mini-title" data-tauri-drag-region>Nothing playing</div>
+              <div class="mini-artist" id="mini-artist" data-tauri-drag-region>Pick a track to listen</div>
+
+              <div class="mini-controls">
+                <button class="mini-ctrl-btn" id="mini-like" title="Like">
+                  <svg viewBox="0 0 16 16"><path d="M5.5 7.5V13H3.2a.7.7 0 0 1-.7-.7V8.2a.7.7 0 0 1 .7-.7h2.3Zm0 0 2-4.4a1.1 1.1 0 0 1 2 .5v2.4h2.6a1.1 1.1 0 0 1 1.1 1.3l-.7 4.2a1.2 1.2 0 0 1-1.2 1H5.5" /></svg>
+                </button>
+                <button class="mini-ctrl-btn" id="mini-prev" title="Previous">
+                  <svg viewBox="0 0 16 16"><path d="M3.5 3.5v9M12.5 3.8 6.2 8l6.3 4.2V3.8Z" fill="currentColor" /></svg>
+                </button>
+                <button class="mini-play-btn" id="mini-play" title="Play / Pause">
+                  <svg id="mini-play-icon" viewBox="0 0 16 16"><polygon points="4.5,3 4.5,13 13,8" fill="currentColor" stroke="none" /></svg>
+                </button>
+                <button class="mini-ctrl-btn" id="mini-next" title="Next">
+                  <svg viewBox="0 0 16 16"><path d="M12.5 3.5v9M3.5 3.8 9.8 8l-6.3 4.2V3.8Z" fill="currentColor" /></svg>
+                </button>
+                <span class="mini-time" id="mini-time">0:00 / 0:00</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="mini-progress-hit" id="mini-progress-hit" title="Seek">
+            <div class="mini-progress-track">
+              <div class="mini-progress-fill" id="mini-progress-fill"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
