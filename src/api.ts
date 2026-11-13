@@ -109,6 +109,12 @@ export const api = {
   fetchLyrics: (browseId: string) => ytmRpc<LyricsResponse>('lyrics', { browseId }),
   playMedia: (videoId: string, playlistId = '') =>
     ytmRpc<{ started: boolean }>('play', { videoId, playlistId }),
+  addToQueue: (videoId: string, position: 'next' | 'end' = 'next') =>
+    ytmRpc<{ ok: boolean; mode: string; count?: number }>('add_to_queue', { videoId, position }),
+  startRadio: (videoId: string) =>
+    ytmRpc<{ started: boolean; playlistId: string }>('start_radio', { videoId }),
+  selectQueueItem: (index: number) =>
+    ytmRpc<{ ok: boolean }>('select_queue_item', { index }),
   getAddToPlaylistOptions: (videoId: string) =>
     ytmRpc<AddToPlaylistOptionsResponse>('add_to_playlist_options', { videoId }),
   addToPlaylist: (playlistId: string, videoId: string, allowDuplicate = false) =>

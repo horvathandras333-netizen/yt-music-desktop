@@ -26,6 +26,9 @@ export interface PlaybackState {
   isReady: boolean;
   isSignedIn: boolean;
   avatarUrl: string;
+  artistBrowseId?: string;
+  albumTitle?: string;
+  albumBrowseId?: string;
 }
 
 export interface ShellState {
@@ -48,6 +51,10 @@ export interface MediaItem {
   browseId: string;
   params: string;
   setVideoId?: string;
+  artistBrowseId?: string;
+  artistName?: string;
+  albumBrowseId?: string;
+  albumTitle?: string;
 }
 
 export interface SearchChip {
@@ -117,6 +124,9 @@ export interface QueueTrack {
   videoId: string;
   playlistId: string;
   selected: boolean;
+  queueIndex?: number;
+  artistBrowseId?: string;
+  albumBrowseId?: string;
 }
 
 export interface NextResponse {

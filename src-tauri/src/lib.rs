@@ -62,6 +62,12 @@ pub struct PlaybackState {
     pub is_signed_in: bool,
     #[serde(default)]
     pub avatar_url: String,
+    #[serde(default)]
+    pub artist_browse_id: String,
+    #[serde(default)]
+    pub album_title: String,
+    #[serde(default)]
+    pub album_browse_id: String,
 }
 
 fn default_volume() -> f64 {
@@ -409,7 +415,10 @@ fn run_ytm_player_action(app: &AppHandle, action: &str) {
         "repeat" => {
             r#"(() => {
                 const btn = document.querySelector('ytmusic-player-bar .repeat');
-                if (btn) btn.click();
+                if (btn) {
+                    btn.click();
+                    setTimeout(() => window.__ytmEmitPlayback?.(), 40);
+                }
             })()"#
         }
         _ => return,
