@@ -1,9 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  AddToPlaylistOptionsResponse,
+  AddToPlaylistResult,
   BrowseResponse,
+  CreatePlaylistResult,
   LyricsResponse,
   NextResponse,
+  SearchSuggestionsResponse,
   ShellState,
   ViewMode,
 } from './types';
@@ -105,4 +109,19 @@ export const api = {
   fetchLyrics: (browseId: string) => ytmRpc<LyricsResponse>('lyrics', { browseId }),
   playMedia: (videoId: string, playlistId = '') =>
     ytmRpc<{ started: boolean }>('play', { videoId, playlistId }),
+  getAddToPlaylistOptions: (videoId: string) =>
+    ytmRpc<AddToPlaylistOptionsResponse>('add_to_playlist_options', { videoId }),
+  addToPlaylist: (playlistId: string, videoId: string, allowDuplicate = false) =>
+    ytmRpc<AddToPlaylistResult>('add_to_playlist', { playlistId, videoId, allowDuplicate }),
+  removeFromPlaylist: (playlistId: string, videoId: string, setVideoId = '') =>
+    ytmRpc<{ ok: boolean }>('remove_from_playlist', { playlistId, videoId, setVideoId }),
+  createPlaylist: (
+    title: string,
+    privacyStatus: 'PRIVATE' | 'UNLISTED' | 'PUBLIC' = 'PRIVATE',
+    videoId = ''
+  ) => ytmRpc<CreatePlaylistResult>('create_playlist', { title, privacyStatus, videoId }),
+  getSearchSuggestions: (input = '') =>
+    ytmRpc<SearchSuggestionsResponse>('search_suggestions', { input }),
+  removeSearchHistory: (feedbackToken: string) =>
+    ytmRpc<{ ok: boolean }>('remove_search_history', { feedbackToken }),
 };

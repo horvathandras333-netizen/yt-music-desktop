@@ -358,6 +358,7 @@
     const playTarget = extractNavTarget(playEndpoint);
     const navTarget = extractNavTarget(r.navigationEndpoint);
     const watchItem = r.playlistItemData?.videoId || playTarget.videoId || navTarget.videoId || '';
+    const setVideoId = r.playlistItemData?.playlistSetVideoId || '';
     const playlistId = playTarget.playlistId || navTarget.playlistId || '';
     const browseId = navTarget.browseId || '';
 
@@ -378,14 +379,26 @@
       playlistId,
       browseId,
       params: navTarget.params || '',
+      setVideoId,
     };
   }
 
   function parseShelvesFromSectionList(sectionList) {
     const contents = sectionList?.contents || [];
     const shelves = [];
+    let pendingLooseItems = [];
+
+    const flushLoose = () => {
+      if (pendingLooseItems.length > 0) {
+        shelves.push({ title: 'Results', layout: 'list', items: pendingLooseItems });
+        pendingLooseItems = [];
+      }
+    };
+
     for (const sec of contents) {
+      if (!sec || typeof sec !== 'object') continue;
       if (sec.musicCarouselShelfRenderer) {
+        flushLoose();
         const c = sec.musicCarouselShelfRenderer;
         const title = textFromRuns(c.header?.musicCarouselShelfBasicHeaderRenderer?.title) || 'For You';
         const items = [];
@@ -395,6 +408,7 @@
         }
         if (items.length > 0) shelves.push({ title, layout: 'carousel', items });
       } else if (sec.musicShelfRenderer) {
+        flushLoose();
         const s = sec.musicShelfRenderer;
         const title = textFromRuns(s.title) || 'Tracks';
         const items = [];
@@ -404,6 +418,7 @@
         }
         if (items.length > 0) shelves.push({ title, layout: 'list', items });
       } else if (sec.musicPlaylistShelfRenderer) {
+        flushLoose();
         const p = sec.musicPlaylistShelfRenderer;
         const items = [];
         for (const raw of p.contents || []) {
@@ -421,6 +436,7 @@
           });
         }
       } else if (sec.gridRenderer) {
+        flushLoose();
         const g = sec.gridRenderer;
         const title = textFromRuns(g.header?.gridHeaderRenderer?.title) || 'Library';
         const items = [];
@@ -430,31 +446,65 @@
         }
         if (items.length > 0) shelves.push({ title, layout: 'grid', items });
       } else if (sec.musicCardShelfRenderer) {
+        flushLoose();
         const card = sec.musicCardShelfRenderer;
         const title = textFromRuns(card.title);
         const subtitle = textFromRuns(card.subtitle);
         const thumbnail = bestThumb(card.thumbnail);
-        const target = extractNavTarget(card.onTap || card.buttons?.[0]?.buttonRenderer?.command);
+        const btnEp =
+          card.buttons?.[0]?.buttonRenderer?.command ||
+          card.buttons?.[0]?.buttonRenderer?.navigationEndpoint ||
+          card.thumbnailOverlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+            ?.playNavigationEndpoint;
+        const target = extractNavTarget(
+          card.onTap || card.title?.runs?.[0]?.navigationEndpoint || btnEp
+        );
+        const playTarget = extractNavTarget(btnEp);
+        const videoId = target.videoId || playTarget.videoId || '';
+        const playlistId = target.playlistId || playTarget.playlistId || '';
+        const browseId = target.browseId || '';
         if (title) {
           shelves.push({
             title: textFromRuns(card.header?.musicCardShelfHeaderBasicRenderer?.title) || 'Top result',
             layout: 'top_result',
             items: [
               {
-                kind: target.videoId ? 'song' : target.browseId?.startsWith('UC') ? 'artist' : 'album',
+                kind: videoId ? 'song' : browseId.startsWith('UC') ? 'artist' : browseId.startsWith('MPRE') || browseId.startsWith('OLAK') ? 'album' : 'playlist',
                 title,
                 subtitle,
                 thumbnail,
-                videoId: target.videoId || '',
-                playlistId: target.playlistId || '',
-                browseId: target.browseId || '',
+                videoId,
+                playlistId,
+                browseId,
                 params: target.params || '',
               },
             ],
           });
         }
+      } else if (sec.itemSectionRenderer) {
+        const inner = sec.itemSectionRenderer.contents || [];
+        const nestedShelves = [];
+        for (const raw of inner) {
+          if (
+            raw.musicCarouselShelfRenderer ||
+            raw.musicShelfRenderer ||
+            raw.musicPlaylistShelfRenderer ||
+            raw.gridRenderer ||
+            raw.musicCardShelfRenderer
+          ) {
+            nestedShelves.push(raw);
+          } else {
+            const parsed = parseResponsiveItem(raw) || parseTwoRowItem(raw);
+            if (parsed && parsed.title) pendingLooseItems.push(parsed);
+          }
+        }
+        if (nestedShelves.length > 0) {
+          flushLoose();
+          shelves.push(...parseShelvesFromSectionList({ contents: nestedShelves }));
+        }
       }
     }
+    flushLoose();
     return shelves;
   }
 
@@ -507,11 +557,12 @@
       json?.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer;
     const secondaryShelves = playlistShelf ? parseShelvesFromSectionList(playlistShelf) : [];
 
+    const firstBlock =
+      json?.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content
+        ?.sectionListRenderer?.contents?.[0];
+
     // Two-column playlists place musicResponsiveHeaderRenderer inside primaryContents
     if (!meta) {
-      const firstBlock =
-        json?.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content
-          ?.sectionListRenderer?.contents?.[0];
       const twoColEditable = firstBlock?.musicEditablePlaylistDetailHeaderRenderer?.header;
       const twoColHeader =
         firstBlock?.musicResponsiveHeaderRenderer ||
@@ -522,8 +573,15 @@
       meta = extractHeaderMeta(twoColHeader);
     }
 
-    if (meta && !meta.playlistId && requestedBrowseId && requestedBrowseId.startsWith('VL')) {
-      meta.playlistId = requestedBrowseId.slice(2);
+    const isEditable = Boolean(
+      json?.header?.musicEditablePlaylistDetailHeaderRenderer ||
+        firstBlock?.musicEditablePlaylistDetailHeaderRenderer
+    );
+    if (meta) {
+      meta.editable = isEditable;
+      if (!meta.playlistId && requestedBrowseId && requestedBrowseId.startsWith('VL')) {
+        meta.playlistId = requestedBrowseId.slice(2);
+      }
     }
 
     return {
@@ -536,7 +594,19 @@
     const tabs = json?.contents?.tabbedSearchResultsRenderer?.tabs || [];
     const firstTab = tabs[0]?.tabRenderer?.content?.sectionListRenderer;
     const shelves = firstTab ? parseShelvesFromSectionList(firstTab) : [];
-    return { shelves };
+    const rawChips = firstTab?.header?.chipCloudRenderer?.chips || [];
+    const chips = rawChips
+      .map((c) => {
+        const r = c?.chipCloudChipRenderer;
+        if (!r) return null;
+        return {
+          title: textFromRuns(r.text),
+          params: r.navigationEndpoint?.searchEndpoint?.params || '',
+          selected: Boolean(r.isSelected),
+        };
+      })
+      .filter((c) => c && c.title);
+    return { meta: null, shelves, chips };
   }
 
   function parseQueuePanel(json) {
@@ -681,6 +751,123 @@
       } else if (kind === 'play') {
         const ok = playMediaInYtm(params);
         data = { started: ok };
+      } else if (kind === 'add_to_playlist_options') {
+        const videoId = String(params.videoId || '').trim();
+        if (!videoId) throw new Error('Missing videoId');
+        const json = await innertubePost('playlist/get_add_to_playlist', { videoIds: [videoId] });
+        const raw = json?.contents?.[0]?.addToPlaylistRenderer?.playlists || [];
+        const playlists = raw
+          .map((entry) => {
+            const p = entry?.playlistAddToOptionRenderer;
+            if (!p || !p.playlistId) return null;
+            return {
+              playlistId: String(p.playlistId),
+              title: textFromRuns(p.title),
+              subtitle: textFromRuns(p.shortBylineText),
+              thumbnail: bestThumb(p.thumbnailRenderer),
+            };
+          })
+          .filter(Boolean);
+        data = { playlists };
+      } else if (kind === 'add_to_playlist') {
+        const playlistId = String(params.playlistId || '').trim();
+        const videoId = String(params.videoId || '').trim();
+        const allowDuplicate = Boolean(params.allowDuplicate);
+        if (!playlistId || !videoId) throw new Error('Missing playlistId or videoId');
+        if (playlistId === 'LM') {
+          await innertubePost('like/like', { target: { videoId } });
+          data = { ok: true, status: 'added' };
+        } else {
+          const action = allowDuplicate
+            ? { addedVideoId: videoId, action: 'ACTION_ADD_VIDEO' }
+            : { addedVideoId: videoId, action: 'ACTION_ADD_VIDEO', dedupeOption: 'DEDUPE_OPTION_CHECK' };
+          const json = await innertubePost('browse/edit_playlist', {
+            playlistId,
+            actions: [action],
+          });
+          const popupConfirm = (json?.actions || []).find(
+            (a) => a?.openPopupAction?.popup?.confirmDialogRenderer
+          )?.openPopupAction?.popup?.confirmDialogRenderer;
+          if (popupConfirm) {
+            const msg = (popupConfirm.dialogMessages || []).map(textFromRuns).filter(Boolean).join(' ');
+            data = {
+              ok: false,
+              status: 'duplicate',
+              message: msg || 'This song is already in the playlist.',
+            };
+          } else if (json?.status && json.status !== 'STATUS_SUCCEEDED') {
+            const toastMsg = (json?.actions || [])
+              .map((a) => textFromRuns(a?.addToToastAction?.item?.notificationTextRenderer?.successResponseText))
+              .find(Boolean);
+            throw new Error(toastMsg || `Could not add to playlist (${json.status})`);
+          } else {
+            data = { ok: true, status: 'added' };
+          }
+        }
+      } else if (kind === 'remove_from_playlist') {
+        const playlistId = String(params.playlistId || '').trim();
+        const videoId = String(params.videoId || '').trim();
+        const setVideoId = String(params.setVideoId || '').trim();
+        if (!playlistId || !videoId) throw new Error('Missing playlistId or videoId');
+        if (playlistId === 'LM') {
+          await innertubePost('like/removelike', { target: { videoId } });
+        } else {
+          const action = setVideoId
+            ? { action: 'ACTION_REMOVE_VIDEO', setVideoId, removedVideoId: videoId }
+            : { action: 'ACTION_REMOVE_VIDEO_BY_VIDEO_ID', removedVideoId: videoId };
+          const json = await innertubePost('browse/edit_playlist', {
+            playlistId,
+            actions: [action],
+          });
+          if (json?.status && json.status !== 'STATUS_SUCCEEDED') {
+            throw new Error(`Could not remove from playlist (${json.status})`);
+          }
+        }
+        data = { ok: true };
+      } else if (kind === 'create_playlist') {
+        const title = String(params.title || '').trim();
+        if (!title) throw new Error('Playlist title is required');
+        const allowedPrivacy = ['PRIVATE', 'UNLISTED', 'PUBLIC'];
+        const privacyStatus = allowedPrivacy.includes(params.privacyStatus)
+          ? params.privacyStatus
+          : 'PRIVATE';
+        const body = { title, privacyStatus };
+        const videoId = String(params.videoId || '').trim();
+        if (videoId) body.videoIds = [videoId];
+        const json = await innertubePost('playlist/create', body);
+        if (!json?.playlistId) {
+          throw new Error('YouTube Music did not return a new playlist ID');
+        }
+        data = { playlistId: String(json.playlistId) };
+      } else if (kind === 'search_suggestions') {
+        const input = String(params.input || '');
+        const json = await innertubePost('music/get_search_suggestions', { input });
+        const suggestions = [];
+        for (const sec of json?.contents || []) {
+          const items = sec?.searchSuggestionsSectionRenderer?.contents || [];
+          for (const entry of items) {
+            const hist = entry?.historySuggestionRenderer;
+            const sug = entry?.searchSuggestionRenderer;
+            const r = hist || sug;
+            if (!r) continue;
+            const query =
+              r.navigationEndpoint?.searchEndpoint?.query ||
+              textFromRuns(r.suggestion) ||
+              '';
+            if (!query) continue;
+            suggestions.push({
+              query,
+              isHistory: Boolean(hist),
+              feedbackToken: hist?.serviceEndpoint?.feedbackEndpoint?.feedbackToken || '',
+            });
+          }
+        }
+        data = { suggestions };
+      } else if (kind === 'remove_search_history') {
+        const feedbackToken = String(params.feedbackToken || '').trim();
+        if (!feedbackToken) throw new Error('Missing feedbackToken');
+        await innertubePost('feedback', { feedbackTokens: [feedbackToken] });
+        data = { ok: true };
       } else {
         throw new Error(`Unknown RPC kind: ${kind}`);
       }

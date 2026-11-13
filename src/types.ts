@@ -47,6 +47,13 @@ export interface MediaItem {
   playlistId: string;
   browseId: string;
   params: string;
+  setVideoId?: string;
+}
+
+export interface SearchChip {
+  title: string;
+  params: string;
+  selected: boolean;
 }
 
 export interface MediaShelf {
@@ -62,11 +69,44 @@ export interface BrowseMeta {
   thumbnail: string;
   videoId: string;
   playlistId: string;
+  editable?: boolean;
 }
 
 export interface BrowseResponse {
   meta: BrowseMeta | null;
   shelves: MediaShelf[];
+  chips?: SearchChip[];
+}
+
+export interface AddToPlaylistOption {
+  playlistId: string;
+  title: string;
+  subtitle: string;
+  thumbnail: string;
+}
+
+export interface AddToPlaylistOptionsResponse {
+  playlists: AddToPlaylistOption[];
+}
+
+export interface AddToPlaylistResult {
+  ok: boolean;
+  status: 'added' | 'duplicate';
+  message?: string;
+}
+
+export interface CreatePlaylistResult {
+  playlistId: string;
+}
+
+export interface SearchSuggestion {
+  query: string;
+  isHistory: boolean;
+  feedbackToken: string;
+}
+
+export interface SearchSuggestionsResponse {
+  suggestions: SearchSuggestion[];
 }
 
 export interface QueueTrack {

@@ -58,6 +58,10 @@
               <svg viewBox="0 0 16 16"><path d="M2.5 7.5 8 2.8l5.5 4.7V13a1 1 0 0 1-1 1h-3v-3.5h-3V14h-3a1 1 0 0 1-1-1V7.5Z" /></svg>
               <span>Home</span>
             </button>
+            <button class="nav-item" data-route="search">
+              <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
+              <span>Search</span>
+            </button>
             <button class="nav-item" data-route="explore">
               <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" /><polygon points="10.2,5.8 8.9,9.1 5.8,10.2 7.1,6.9" /></svg>
               <span>Explore</span>
@@ -79,13 +83,13 @@
             <button class="mini-link-btn" id="btn-refresh-playlists" title="Refresh playlists">↻</button>
           </div>
           <div class="playlist-scroll" id="sidebar-playlists">
-            <button class="playlist-item" data-browse="FEmusic_liked_videos" data-playlist-id="LM" title="Liked Music">
+            <div class="playlist-item" role="button" tabindex="0" data-browse="FEmusic_liked_videos" data-playlist-id="LM" title="Liked Music">
               <span class="pl-badge liked">♥</span>
               <span class="pl-text">
                 <span class="pl-name">Liked Music</span>
                 <span class="pl-sub">Auto playlist</span>
               </span>
-            </button>
+            </div>
           </div>
 
           <div class="sidebar-footer">
@@ -126,17 +130,20 @@
               </button>
             </div>
 
-            <form class="search-form" id="search-form">
-              <svg class="search-icon" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
-              <input
-                type="search"
-                id="search-input"
-                placeholder="Search songs, artists, albums, playlists..."
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <kbd>Ctrl+K</kbd>
-            </form>
+            <div class="search-wrap" id="search-wrap">
+              <form class="search-form" id="search-form">
+                <svg class="search-icon" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
+                <input
+                  type="search"
+                  id="search-input"
+                  placeholder="Search songs, artists, albums, playlists..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <kbd>Ctrl+K</kbd>
+              </form>
+              <div class="search-dropdown hidden" id="search-dropdown" role="listbox" aria-label="Recent searches and suggestions"></div>
+            </div>
 
             <div class="topbar-actions" data-tauri-drag-region>
               <button class="icon-btn" id="btn-open-web" title="Open YouTube Music Web View">
@@ -183,6 +190,9 @@
               </div>
               <button class="icon-btn" id="pb-like" title="Like track">
                 <svg viewBox="0 0 16 16"><path d="M5.5 7.5V13H3.2a.7.7 0 0 1-.7-.7V8.2a.7.7 0 0 1 .7-.7h2.3Zm0 0 2-4.4a1.1 1.1 0 0 1 2 .5v2.4h2.6a1.1 1.1 0 0 1 1.1 1.3l-.7 4.2a1.2 1.2 0 0 1-1.2 1H5.5" /></svg>
+              </button>
+              <button class="icon-btn" id="pb-add-playlist" title="Add to playlist" disabled>
+                <svg viewBox="0 0 16 16"><path d="M2.5 4.5h8M2.5 8h6M2.5 11.5h5M12 8.5v5M9.5 11h5" /></svg>
               </button>
             </div>
 
@@ -371,6 +381,58 @@
           </div>
         </div>
       </section>
+
+      <!-- Save to Playlist Modal -->
+      <div class="modal-backdrop hidden" id="playlist-modal" role="dialog" aria-modal="true" aria-labelledby="pl-modal-title">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2 id="pl-modal-title">Save to playlist</h2>
+            <button class="icon-btn" id="pl-modal-close" title="Close">
+              <svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7" /></svg>
+            </button>
+          </div>
+          <div class="modal-track-preview" id="pl-modal-track"></div>
+          <div class="modal-controls">
+            <input type="search" class="modal-input" id="pl-modal-filter" placeholder="Filter playlists..." autocomplete="off" />
+            <button class="fluent-btn small" id="pl-modal-new-toggle">+ New playlist</button>
+          </div>
+          <form class="modal-new-form hidden" id="pl-modal-new-form">
+            <input type="text" class="modal-input" id="pl-modal-new-name" placeholder="Playlist name..." maxlength="150" autocomplete="off" />
+            <select class="modal-select" id="pl-modal-new-privacy" aria-label="Playlist visibility">
+              <option value="PRIVATE">Private</option>
+              <option value="UNLISTED">Unlisted</option>
+              <option value="PUBLIC">Public</option>
+            </select>
+            <button type="submit" class="fluent-btn primary small" id="pl-modal-new-submit">Create &amp; Add</button>
+          </form>
+          <div class="modal-banner hidden" id="pl-modal-banner"></div>
+          <div class="modal-list" id="pl-modal-list"></div>
+        </div>
+      </div>
+
+      <!-- Add Songs to Playlist Modal -->
+      <div class="modal-backdrop hidden" id="add-songs-modal" role="dialog" aria-modal="true" aria-labelledby="as-modal-title">
+        <div class="modal-card wide">
+          <div class="modal-head">
+            <h2 id="as-modal-title">Add songs to playlist</h2>
+            <button class="icon-btn" id="as-modal-close" title="Close">
+              <svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7" /></svg>
+            </button>
+          </div>
+          <form class="modal-search-form" id="as-modal-form">
+            <input type="search" class="modal-input" id="as-modal-input" placeholder="Search YouTube Music for songs, artists, or titles..." autocomplete="off" />
+            <button type="submit" class="fluent-btn primary small">Search</button>
+          </form>
+          <div class="modal-banner hidden" id="as-modal-banner"></div>
+          <div class="modal-list" id="as-modal-results"></div>
+        </div>
+      </div>
+
+      <!-- Context Menu -->
+      <div class="context-menu hidden" id="context-menu" role="menu"></div>
+
+      <!-- Toast Stack -->
+      <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
     </div>
 
     <script type="module" src="/src/main.ts"></script>
