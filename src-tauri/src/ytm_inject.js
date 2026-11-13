@@ -103,7 +103,8 @@
   const origFetch = window.fetch.bind(window);
   window.fetch = async function (input, init) {
     if (minimizeAds) {
-      const reqUrl = typeof input === 'string' ? input : input?.url || '';
+      // input may be a string, a URL object or a Request
+      const reqUrl = input instanceof Request ? input.url : String(input ?? '');
       if (
         reqUrl.includes('doubleclick.net') ||
         reqUrl.includes('googlesyndication.com') ||
@@ -720,8 +721,7 @@
     };
   }
 
-  function readPlaybackState() {
-    const adActive = handleActiveAd();
+  function readPlaybackState(adActive) {
     const video = document.querySelector('video');
     const meta = navigator.mediaSession && navigator.mediaSession.metadata;
 
@@ -792,8 +792,8 @@
   let lastPayloadKey = '';
   let lastSentAt = 0;
 
-  function emitPlayback(force = false) {
-    const state = readPlaybackState();
+  function emitPlayback(force = false, adActive = handleActiveAd()) {
+    const state = readPlaybackState(adActive);
     const roundedTime = Math.floor(state.currentTime);
     const key = [
       state.title,
@@ -838,7 +838,7 @@
       pruneAdsFromObj(window.ytInitialPlayerResponse);
     }
     const adActive = handleActiveAd();
-    emitPlayback(adActive);
+    emitPlayback(adActive, adActive);
   }, 400);
 
   emitPlayback(true);

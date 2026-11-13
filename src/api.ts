@@ -16,15 +16,26 @@ interface PendingRpc {
 
 const pending = new Map<string, PendingRpc>();
 let rpcSeq = 0;
-let listenerInit = false;
+let bridgeInit: Promise<void> | null = null;
+let relayToken: Promise<string> | null = null;
 
-export async function initRpcBridge(): Promise<void> {
-  if (listenerInit) return;
-  listenerInit = true;
-  await listen<{ reqId: string; ok: boolean; data?: unknown; error?: string }>(
+/**
+ * Listen to an event relayed by the Rust shell. Rust wraps each one as { token, data };
+ * anything without the session token (for example an event the remote YTM page emitted
+ * directly) is dropped.
+ */
+export async function listenRelay<T>(event: string, handler: (data: T) => void): Promise<void> {
+  relayToken ??= invoke<string>('get_relay_token');
+  const token = await relayToken;
+  await listen<{ token?: string; data: T }>(event, (e) => {
+    if (e.payload && e.payload.token === token) handler(e.payload.data);
+  });
+}
+
+export function initRpcBridge(): Promise<void> {
+  bridgeInit ??= listenRelay<{ reqId: string; ok: boolean; data?: unknown; error?: string }>(
     'ytm-response',
-    (event) => {
-      const msg = event.payload;
+    (msg) => {
       if (!msg || !msg.reqId) return;
       const entry = pending.get(msg.reqId);
       if (!entry) return;
@@ -37,6 +48,7 @@ export async function initRpcBridge(): Promise<void> {
       }
     }
   );
+  return bridgeInit;
 }
 
 export async function ytmRpc<T>(kind: string, params: Record<string, unknown> = {}): Promise<T> {
