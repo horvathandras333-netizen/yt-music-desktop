@@ -113,7 +113,13 @@
         reqUrl.includes('/api/stats/ads') ||
         reqUrl.includes('/get_midroll_info')
       ) {
-        return new Response('', { status: 200, statusText: 'OK' });
+        return new Response(reqUrl.includes('/get_midroll_info') ? '{}' : '', {
+          status: 200,
+          statusText: 'OK',
+          headers: reqUrl.includes('/get_midroll_info')
+            ? { 'Content-Type': 'application/json' }
+            : undefined,
+        });
       }
       const res = await origFetch(input, init);
       if (
@@ -131,10 +137,13 @@
           ) {
             const parsed = origJsonParse(text);
             pruneAdsFromObj(parsed);
+            const headers = new Headers(res.headers);
+            headers.delete('content-length');
+            headers.delete('content-encoding');
             return new Response(JSON.stringify(parsed), {
               status: res.status,
               statusText: res.statusText,
-              headers: res.headers,
+              headers,
             });
           }
         } catch (_) {}
@@ -750,7 +759,7 @@
     const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
     const duration = video && Number.isFinite(video.duration) ? video.duration : 0;
     const volume = video && Number.isFinite(video.volume) ? video.volume : 1;
-    const isMuted = video ? Boolean(video.muted) : false;
+    const isMuted = adActive && adActiveMuted ? savedMuteBeforeAd : video ? Boolean(video.muted) : false;
 
     const likeBtn = document.querySelector(
       'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-like button'
