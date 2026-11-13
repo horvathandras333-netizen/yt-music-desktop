@@ -510,25 +510,18 @@ fn set_volume(
 ) -> Result<(), String> {
     ensure_chrome(&webview)?;
     let ytm = app.get_webview("ytm").ok_or("ytm webview missing")?;
-    let mut parts = Vec::new();
-    if let Some(v) = volume {
-        if v.is_finite() {
-            let clamped = v.clamp(0.0, 1.0);
-            parts.push(format!("v.volume = {clamped};"));
-            if clamped > 0.0 && muted.is_none() {
-                parts.push("v.muted = false;".to_string());
-            }
-        }
-    }
-    if let Some(m) = muted {
-        parts.push(format!("v.muted = {m};"));
-    }
-    if parts.is_empty() {
+    let vol_arg = volume
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{}", v.clamp(0.0, 1.0)))
+        .unwrap_or_else(|| "null".to_string());
+    let mute_arg = muted
+        .map(|m| m.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    if vol_arg == "null" && mute_arg == "null" {
         return Ok(());
     }
     let js = format!(
-        "(() => {{ const v = document.querySelector('video'); if (v) {{ {} }} }})()",
-        parts.join(" ")
+        "(() => {{ if (typeof window.__ytmSetVolume === 'function') {{ window.__ytmSetVolume({vol_arg}, {mute_arg}); return; }} const v = document.querySelector('video'); if (v) {{ if ({vol_arg} !== null) {{ v.volume = {vol_arg}; if ({vol_arg} > 0 && {mute_arg} === null) v.muted = false; }} if ({mute_arg} !== null) v.muted = {mute_arg}; }} }})()"
     );
     ytm.eval(&js).map_err(|e| e.to_string())
 }

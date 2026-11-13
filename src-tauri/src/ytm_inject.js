@@ -10,6 +10,70 @@
 
   let adActiveMuted = false;
   let savedMuteBeforeAd = false;
+  const VOL_STORAGE_KEY = 'ytm_desktop_volume';
+  const MUTE_STORAGE_KEY = 'ytm_desktop_muted';
+  let restoredVolumeOnBoot = false;
+
+  function applyPlayerVolume(volume, muted) {
+    const mp = document.querySelector('#movie_player');
+    const video = document.querySelector('video');
+
+    if (typeof volume === 'number' && Number.isFinite(volume)) {
+      const clamped = Math.max(0, Math.min(1, volume));
+      const pct = Math.round(clamped * 100);
+      try {
+        localStorage.setItem(VOL_STORAGE_KEY, String(clamped));
+      } catch (_) {}
+      // Prefer YouTube player's API so loudness normalization preserves the
+      // user's volume across track changes instead of resetting <video>.volume.
+      if (mp && typeof mp.setVolume === 'function') {
+        mp.setVolume(pct);
+      } else if (video) {
+        video.volume = clamped;
+      }
+      if (clamped > 0 && muted == null) {
+        muted = false;
+      }
+    }
+
+    if (typeof muted === 'boolean') {
+      try {
+        localStorage.setItem(MUTE_STORAGE_KEY, muted ? '1' : '0');
+      } catch (_) {}
+      if (adActiveMuted) {
+        savedMuteBeforeAd = muted;
+      }
+      if (mp && typeof mp.mute === 'function' && typeof mp.unMute === 'function') {
+        if (muted) mp.mute();
+        else mp.unMute();
+      }
+      if (video) {
+        video.muted = adActiveMuted ? true : muted;
+      }
+    }
+  }
+
+  function restorePersistedVolume() {
+    if (restoredVolumeOnBoot) return;
+    const mp = document.querySelector('#movie_player');
+    if (!mp || typeof mp.setVolume !== 'function') return;
+    restoredVolumeOnBoot = true;
+    try {
+      const savedVolRaw = localStorage.getItem(VOL_STORAGE_KEY);
+      const savedMuteRaw = localStorage.getItem(MUTE_STORAGE_KEY);
+      const v = savedVolRaw !== null ? Number(savedVolRaw) : null;
+      const m = savedMuteRaw !== null ? savedMuteRaw === '1' : null;
+      if ((v !== null && Number.isFinite(v)) || m !== null) {
+        applyPlayerVolume(v !== null && Number.isFinite(v) ? v : null, m);
+      }
+    } catch (_) {}
+  }
+
+  window.__ytmSetVolume = (volume, muted) => {
+    restoredVolumeOnBoot = true;
+    applyPlayerVolume(volume, muted);
+    emitPlayback(true);
+  };
 
   function pruneAdsFromObj(obj) {
     if (!obj || typeof obj !== 'object') return obj;
@@ -945,8 +1009,22 @@
     const isPlaying = video ? !video.paused && !video.ended && video.readyState > 1 : false;
     const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
     const duration = video && Number.isFinite(video.duration) ? video.duration : 0;
-    const volume = video && Number.isFinite(video.volume) ? video.volume : 1;
-    const isMuted = adActive && adActiveMuted ? savedMuteBeforeAd : video ? Boolean(video.muted) : false;
+    const mp = document.querySelector('#movie_player');
+    const mpVol = mp && typeof mp.getVolume === 'function' ? Number(mp.getVolume()) : NaN;
+    const volume = Number.isFinite(mpVol)
+      ? Math.max(0, Math.min(1, mpVol / 100))
+      : video && Number.isFinite(video.volume)
+        ? video.volume
+        : 1;
+    const mpMuted = mp && typeof mp.isMuted === 'function' ? mp.isMuted() : null;
+    const isMuted =
+      adActive && adActiveMuted
+        ? savedMuteBeforeAd
+        : typeof mpMuted === 'boolean'
+          ? mpMuted
+          : video
+            ? Boolean(video.muted)
+            : false;
 
     const likeBtn = document.querySelector(
       'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-like button'
@@ -1030,6 +1108,7 @@
 
   setInterval(() => {
     hookVideo();
+    restorePersistedVolume();
     if (window.ytInitialPlayerResponse) {
       pruneAdsFromObj(window.ytInitialPlayerResponse);
     }

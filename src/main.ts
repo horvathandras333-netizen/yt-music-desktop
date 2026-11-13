@@ -113,6 +113,7 @@ let cachedNext: NextResponse | null = null;
 let cachedLyrics: { browseId: string; text: string; source: string } | null = null;
 let renderSeq = 0;
 let volDragging = false;
+let volLockUntil = 0;
 let lastBrowse: { key: string; res: BrowseResponse } | null = null;
 let reuseBrowseOnce = false;
 const SEARCH_HISTORY_KEY = 'ytm_search_history';
@@ -1462,7 +1463,12 @@ function renderPlayback(pb: PlaybackState) {
     pb.videoId !== prevVideo ||
     pb.playlistId !== currentPlayback.playlistId ||
     pb.isPlaying !== currentPlayback.isPlaying;
-  currentPlayback = pb;
+  const prevVol = currentPlayback.volume;
+  const prevMuted = currentPlayback.isMuted;
+  const volLocked = volDragging || Date.now() < volLockUntil;
+  currentPlayback = volLocked
+    ? { ...pb, volume: prevVol, isMuted: prevMuted }
+    : pb;
   if (marksChanged) refreshPlayingMarks();
 
   // Dynamic ambient artwork tint (JSON.stringify quotes and escapes the URL for CSS)
@@ -1512,8 +1518,10 @@ function renderPlayback(pb: PlaybackState) {
   pbLike.classList.toggle('active', pb.isLiked);
   pbAddPlaylist.disabled = !pb.videoId;
   pbRepeat.classList.toggle('active', pb.repeat !== 'off');
-  pbMute.classList.toggle('active', pb.isMuted);
-  if (!volDragging) pbVolSlider.value = String(pb.isMuted ? 0 : Math.round(pb.volume * 100));
+  if (!volLocked) {
+    pbMute.classList.toggle('active', pb.isMuted);
+    pbVolSlider.value = String(pb.isMuted ? 0 : Math.round(pb.volume * 100));
+  }
 
   const pct = pb.duration > 0 ? Math.min(100, Math.max(0, (pb.currentTime / pb.duration) * 100)) : 0;
   pbSeekFill.style.width = `${pct}%`;
@@ -2398,8 +2406,15 @@ pbSeekWrap.addEventListener('click', (e) => {
   void api.seekTo(ratio * currentPlayback.duration);
 });
 
-pbMute.addEventListener('click', () => void api.setVolume(undefined, !currentPlayback.isMuted));
-// Don't let playback updates move the thumb while the user drags it.
+pbMute.addEventListener('click', () => {
+  const nextMuted = !currentPlayback.isMuted;
+  volLockUntil = Date.now() + 600;
+  currentPlayback.isMuted = nextMuted;
+  pbMute.classList.toggle('active', nextMuted);
+  pbVolSlider.value = String(nextMuted ? 0 : Math.round(currentPlayback.volume * 100));
+  void api.setVolume(undefined, nextMuted);
+});
+// Don't let playback updates move the thumb while the user drags or adjusts it.
 pbVolSlider.addEventListener('pointerdown', () => (volDragging = true));
 const endVolDrag = () => (volDragging = false);
 window.addEventListener('pointerup', endVolDrag);
@@ -2407,6 +2422,10 @@ window.addEventListener('pointercancel', endVolDrag);
 pbVolSlider.addEventListener('change', endVolDrag);
 pbVolSlider.addEventListener('input', () => {
   const val = Number(pbVolSlider.value) / 100;
+  volLockUntil = Date.now() + 600;
+  currentPlayback.volume = val;
+  currentPlayback.isMuted = val === 0;
+  pbMute.classList.toggle('active', val === 0);
   void api.setVolume(val, val === 0);
 });
 
