@@ -32,6 +32,14 @@ npm run tauri build
 Standalone executable: `src-tauri/target/release/yt-music-desktop.exe`
 Installer bundles (when run without `--no-bundle`): `src-tauri/target/release/bundle/`
 
+## Download & Install (Windows 11)
+
+1. Open the repository **Releases** page on GitHub (requires access to the private repo — invite testers under **Settings -> Collaborators**).
+2. Download `YouTube.Music_0.1.0_x64-setup.exe` (recommended NSIS installer) or `YouTube.Music_0.1.0_x64_en-US.msi` from the latest release.
+3. Because the installer is not EV code-signed, Windows SmartScreen may show *"Windows protected your PC"* — click **More info** -> **Run anyway** to install.
+
+Future releases can be automated by pushing a version tag (`git tag v0.1.1 && git push origin v0.1.1`) or running `.github/workflows/release.yml`.
+
 ## Lessons & Pre-Ship Checklist
 
 - **2026-11-14 (Never ship before reviewing and testing):** never hand over a build or report a fix as done without completing all steps below after the *final* edit:
