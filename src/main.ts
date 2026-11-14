@@ -259,6 +259,32 @@ function navigateTo(entry: RouteEntry) {
   void renderCurrentRoute();
 }
 
+function goBack(): boolean {
+  if (appRoot.dataset.mode === 'settings') {
+    void api.setViewMode('normal');
+    return true;
+  }
+  if (appRoot.dataset.mode && appRoot.dataset.mode !== 'normal') {
+    return false;
+  }
+  if (historyIndex <= 0) return false;
+  historyIndex--;
+  updateNavUI();
+  void renderCurrentRoute();
+  return true;
+}
+
+function goForward(): boolean {
+  if (appRoot.dataset.mode && appRoot.dataset.mode !== 'normal') {
+    return false;
+  }
+  if (historyIndex >= historyStack.length - 1) return false;
+  historyIndex++;
+  updateNavUI();
+  void renderCurrentRoute();
+  return true;
+}
+
 function openItem(item: MediaItem, fallbackPlaylistId = '') {
   if (item.videoId && item.kind === 'song') {
     void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId);
@@ -641,7 +667,7 @@ async function renderLibrary(seq: number) {
     if (res.shelves.length === 0) {
       mainStage.append(makeEl('div', 'empty-state', 'Nothing here yet.'));
     } else {
-      renderShelves(mainStage, res.shelves);
+      renderShelves(mainStage, res.shelves, libraryTab === 'liked' ? 'LM' : '');
     }
   } catch (err) {
     if (seq !== renderSeq) return;
@@ -1662,9 +1688,7 @@ function finishSleepTimer() {
   if (sleepState.mode === 'off') return;
   sleepState = { mode: 'off', endsAt: 0, trackVideoId: '' };
   renderSleepUi();
-  if (currentPlayback.isPlaying) {
-    void api.playerAction('play_pause');
-  }
+  void api.playerAction('pause');
   showToast('Sleep timer finished — playback paused');
 }
 
@@ -2628,20 +2652,39 @@ document.querySelectorAll<HTMLButtonElement>('.nav-item').forEach((btn) => {
 });
 
 btnHistBack.addEventListener('click', () => {
-  if (historyIndex > 0) {
-    historyIndex--;
-    updateNavUI();
-    void renderCurrentRoute();
-  }
+  goBack();
 });
 
 btnHistFwd.addEventListener('click', () => {
-  if (historyIndex < historyStack.length - 1) {
-    historyIndex++;
-    updateNavUI();
-    void renderCurrentRoute();
-  }
+  goForward();
 });
+
+// Support mouse Back/Forward side buttons (XBUTTON1 = 3, XBUTTON2 = 4).
+['mousedown', 'auxclick'].forEach((evt) => {
+  window.addEventListener(
+    evt,
+    (e) => {
+      const me = e as MouseEvent;
+      if (me.button === 3 || me.button === 4) {
+        me.preventDefault();
+      }
+    },
+    { capture: true }
+  );
+});
+window.addEventListener(
+  'mouseup',
+  (e) => {
+    if (e.button === 3) {
+      e.preventDefault();
+      goBack();
+    } else if (e.button === 4) {
+      e.preventDefault();
+      goForward();
+    }
+  },
+  { capture: true }
+);
 
 ['mousedown', 'pointerdown'].forEach((evt) => {
   searchWrap.addEventListener(evt, (e) => e.stopPropagation());
@@ -2938,6 +2981,29 @@ window.addEventListener('keydown', (e) => {
   }
   const activeTag = document.activeElement?.tagName;
   const typing = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+
+  if (e.key === 'BrowserBack') {
+    e.preventDefault();
+    goBack();
+    return;
+  }
+  if (e.key === 'BrowserForward') {
+    e.preventDefault();
+    goForward();
+    return;
+  }
+  if (!typing && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      goBack();
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      goForward();
+      return;
+    }
+  }
 
   if (e.ctrlKey && !e.shiftKey && !e.altKey) {
     const k = e.key.toLowerCase();

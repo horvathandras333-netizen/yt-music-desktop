@@ -82,7 +82,7 @@ export const api = {
   getShellState: () => invoke<ShellState>('get_shell_state'),
   navAction: (action: 'signin' | 'switch_account' | 'open_web' | 'close_web' | 'reload') =>
     invoke('nav_action', { action }),
-  playerAction: (action: 'play_pause' | 'next' | 'prev' | 'like' | 'shuffle' | 'repeat') =>
+  playerAction: (action: 'play_pause' | 'pause' | 'next' | 'prev' | 'like' | 'shuffle' | 'repeat') =>
     invoke('player_action', { action }),
   seekTo: (seconds: number) => invoke('seek_to', { seconds }),
   setVolume: (volume?: number, muted?: boolean) => invoke('set_volume', { volume, muted }),

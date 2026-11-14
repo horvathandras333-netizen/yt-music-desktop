@@ -382,20 +382,38 @@ fn run_ytm_player_action(app: &AppHandle, action: &str) {
     let script = match action {
         "play_pause" => {
             r#"(() => {
+                window.__ytmNotePlayPause?.();
                 const btn = document.querySelector('ytmusic-player-bar .play-pause-button');
                 if (btn) { btn.click(); return; }
                 const v = document.querySelector('video');
                 if (v) { v.paused ? v.play() : v.pause(); }
             })()"#
         }
+        "pause" => {
+            r#"(() => {
+                window.__ytmSetPaused?.(true);
+                const mp = document.querySelector('#movie_player');
+                const v = document.querySelector('video');
+                if (mp && typeof mp.pauseVideo === 'function') {
+                    try { mp.pauseVideo(); } catch (_) {}
+                }
+                if (v && !v.paused) {
+                    const btn = document.querySelector('ytmusic-player-bar .play-pause-button');
+                    if (btn) btn.click();
+                    else v.pause();
+                }
+            })()"#
+        }
         "next" => {
             r#"(() => {
+                window.__ytmExpectTrackStart?.();
                 const btn = document.querySelector('ytmusic-player-bar .next-button');
                 if (btn) btn.click();
             })()"#
         }
         "prev" => {
             r#"(() => {
+                window.__ytmExpectTrackStart?.();
                 const btn = document.querySelector('ytmusic-player-bar .previous-button');
                 if (btn) btn.click();
             })()"#

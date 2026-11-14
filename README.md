@@ -31,3 +31,11 @@ npm run tauri build
 
 Standalone executable: `src-tauri/target/release/yt-music-desktop.exe`
 Installer bundles (when run without `--no-bundle`): `src-tauri/target/release/bundle/`
+
+## Lessons & Pre-Ship Checklist
+
+- **2026-11-14 (Never ship before reviewing and testing):** never hand over a build or report a fix as done without completing all steps below after the *final* edit:
+  1. Review `git diff` across `src/` and `src-tauri/`.
+  2. Run `artifex doctor`, then rebuild the release `.exe` (`TEMP=D:\Render\tmp`, `TMP=D:\Render\tmp`, `npx tauri build --no-bundle`).
+  3. Run end-to-end CDP verification against `src-tauri/target/release/yt-music-desktop.exe` in an isolated `WEBVIEW2_USER_DATA_FOLDER` with `--mute-audio` enabled for automated playback (and check CoreAudio session + `video.muted` / `mp.isMuted()` / decoded audio bytes separately).
+  4. Verify `Get-Process -Name "*yt-music*"` returns nothing before closing out.
