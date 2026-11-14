@@ -492,7 +492,19 @@
     const playTarget = extractNavTarget(playEndpoint);
     const navTarget = extractNavTarget(r.navigationEndpoint);
     const watchItem = r.playlistItemData?.videoId || playTarget.videoId || navTarget.videoId || '';
-    const setVideoId = r.playlistItemData?.playlistSetVideoId || '';
+    let setVideoId = r.playlistItemData?.playlistSetVideoId || '';
+    if (!setVideoId && Array.isArray(r.menu?.menuRenderer?.items)) {
+      for (const mi of r.menu.menuRenderer.items) {
+        const actions = mi?.menuServiceItemRenderer?.serviceEndpoint?.playlistEditEndpoint?.actions;
+        if (Array.isArray(actions)) {
+          const act = actions.find((a) => a && a.setVideoId);
+          if (act && act.setVideoId) {
+            setVideoId = String(act.setVideoId);
+            break;
+          }
+        }
+      }
+    }
     const playlistId = playTarget.playlistId || navTarget.playlistId || '';
     const browseId = navTarget.browseId || '';
     const bylineRuns = [];
@@ -764,7 +776,11 @@
     for (const tab of tabs) {
       const tr = tab?.tabRenderer;
       if (!tr) continue;
-      if (tr.endpoint?.browseEndpoint?.browseId && (tr.title === 'Lyrics' || tr.endpoint.browseEndpoint.browseId.startsWith('MPLYt'))) {
+      if (
+        !tr.unselectable &&
+        tr.endpoint?.browseEndpoint?.browseId &&
+        (tr.title === 'Lyrics' || tr.endpoint.browseEndpoint.browseId.startsWith('MPLYt'))
+      ) {
         lyricsBrowseId = tr.endpoint.browseEndpoint.browseId;
       }
       const panelContents =
@@ -836,12 +852,15 @@
     return { lyrics: '', source: '' };
   }
 
+  function normalizePlaylistId(raw) {
+    const id = String(raw || '').trim();
+    if (!id) return '';
+    if (id === 'VLLM') return 'LM';
+    return id.startsWith('VL') ? id.slice(2) : id;
+  }
+
   function playMediaInYtm({ videoId, playlistId, params }) {
-    if (playlistId === 'VLLM') {
-      playlistId = 'LM';
-    } else if (typeof playlistId === 'string' && playlistId.startsWith('VL')) {
-      playlistId = playlistId.slice(2);
-    }
+    playlistId = normalizePlaylistId(playlistId);
     const app = document.querySelector('ytmusic-app');
     const endpoint = {};
     if (videoId) {
@@ -902,8 +921,22 @@
     try {
       let data = null;
       if (kind === 'home') {
-        const json = await innertubePost('browse', { browseId: 'FEmusic_home' });
-        data = normalizeBrowse(json);
+        const [homeRes, histRes] = await Promise.allSettled([
+          innertubePost('browse', { browseId: 'FEmusic_home' }),
+          innertubePost('browse', { browseId: 'FEmusic_history' }),
+        ]);
+        if (homeRes.status !== 'fulfilled') throw homeRes.reason;
+        data = normalizeBrowse(homeRes.value);
+        const historySongs = [];
+        if (histRes.status === 'fulfilled') {
+          const hist = normalizeBrowse(histRes.value, 'FEmusic_history');
+          for (const shelf of hist.shelves || []) {
+            for (const it of shelf.items || []) {
+              if (it && it.videoId) historySongs.push(it);
+            }
+          }
+        }
+        data.historySongs = historySongs;
       } else if (kind === 'explore') {
         const json = await innertubePost('browse', { browseId: 'FEmusic_explore' });
         data = normalizeBrowse(json);
@@ -1036,7 +1069,7 @@
           .filter(Boolean);
         data = { playlists };
       } else if (kind === 'add_to_playlist') {
-        const playlistId = String(params.playlistId || '').trim();
+        const playlistId = normalizePlaylistId(params.playlistId);
         const videoId = String(params.videoId || '').trim();
         const allowDuplicate = Boolean(params.allowDuplicate);
         if (!playlistId || !videoId) throw new Error('Missing playlistId or videoId');
@@ -1071,7 +1104,7 @@
           }
         }
       } else if (kind === 'remove_from_playlist') {
-        const playlistId = String(params.playlistId || '').trim();
+        const playlistId = normalizePlaylistId(params.playlistId);
         const videoId = String(params.videoId || '').trim();
         const setVideoId = String(params.setVideoId || '').trim();
         if (!playlistId || !videoId) throw new Error('Missing playlistId or videoId');
@@ -1088,6 +1121,23 @@
           if (json?.status && json.status !== 'STATUS_SUCCEEDED') {
             throw new Error(`Could not remove from playlist (${json.status})`);
           }
+        }
+        data = { ok: true };
+      } else if (kind === 'move_in_playlist') {
+        const playlistId = normalizePlaylistId(params.playlistId);
+        const setVideoId = String(params.setVideoId || '').trim();
+        const successorSetVideoId = String(params.successorSetVideoId || '').trim();
+        if (!playlistId || !setVideoId) throw new Error('Missing playlistId or setVideoId');
+        const action = { action: 'ACTION_MOVE_VIDEO_BEFORE', setVideoId };
+        if (successorSetVideoId) {
+          action.movedSetVideoIdSuccessor = successorSetVideoId;
+        }
+        const json = await innertubePost('browse/edit_playlist', {
+          playlistId,
+          actions: [action],
+        });
+        if (json?.status && json.status !== 'STATUS_SUCCEEDED') {
+          throw new Error(`Could not reorder playlist (${json.status})`);
         }
         data = { ok: true };
       } else if (kind === 'create_playlist') {

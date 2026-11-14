@@ -83,6 +83,7 @@ export interface BrowseResponse {
   meta: BrowseMeta | null;
   shelves: MediaShelf[];
   chips?: SearchChip[];
+  historySongs?: MediaItem[];
 }
 
 export interface AddToPlaylistOption {

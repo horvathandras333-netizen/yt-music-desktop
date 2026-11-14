@@ -1,6 +1,7 @@
 import './styles.css';
 import { api, initRpcBridge, listenRelay } from './api';
 import type {
+  AddToPlaylistOption,
   BrowseResponse,
   MediaItem,
   MediaShelf,
@@ -15,7 +16,22 @@ const el = <T extends Element>(id: string) => document.getElementById(id) as unk
 
 const appRoot = el<HTMLDivElement>('app');
 const ambientBg = el<HTMLDivElement>('ambient-bg');
+const stageSplit = el<HTMLDivElement>('stage-split');
 const mainStage = el<HTMLElement>('main-stage');
+const nowPlayingRail = el<HTMLElement>('now-playing-rail');
+const npRailCollapse = el<HTMLButtonElement>('np-rail-collapse');
+const npRailContext = el<HTMLDivElement>('np-rail-context');
+const npRailExpand = el<HTMLButtonElement>('np-rail-expand');
+const npRailCoverBtn = el<HTMLButtonElement>('np-rail-cover-btn');
+const npRailCover = el<HTMLImageElement>('np-rail-cover');
+const npRailCoverFallback = el<HTMLDivElement>('np-rail-cover-fallback');
+const npRailTitle = el<HTMLButtonElement>('np-rail-title');
+const npRailArtist = el<HTMLButtonElement>('np-rail-artist');
+const npRailLike = el<HTMLButtonElement>('np-rail-like');
+const npRailAdd = el<HTMLButtonElement>('np-rail-add');
+const npRailLyrics = el<HTMLButtonElement>('np-rail-lyrics');
+const npRailQueueOpen = el<HTMLButtonElement>('np-rail-queue-open');
+const npRailQueueList = el<HTMLDivElement>('np-rail-queue-list');
 const sidebarPlaylists = el<HTMLDivElement>('sidebar-playlists');
 const sidebarAvatar = el<HTMLImageElement>('sidebar-avatar');
 const sidebarAvatarPlaceholder = el<HTMLDivElement>('sidebar-avatar-placeholder');
@@ -37,6 +53,9 @@ const pbTitle = el<HTMLDivElement>('pb-title');
 const pbArtist = el<HTMLButtonElement>('pb-artist');
 const pbLike = el<HTMLButtonElement>('pb-like');
 const pbAddPlaylist = el<HTMLButtonElement>('pb-add-playlist');
+const pbLyricsBtn = el<HTMLButtonElement>('pb-lyrics-btn');
+const pbRailBtn = el<HTMLButtonElement>('pb-rail-btn');
+const pbQueueBtn = el<HTMLButtonElement>('pb-queue-btn');
 const pbShuffle = el<HTMLButtonElement>('pb-shuffle');
 const pbPlayIcon = el<SVGSVGElement>('pb-play-icon');
 const pbSleep = el<HTMLButtonElement>('pb-sleep');
@@ -117,6 +136,12 @@ let playlistsLoadedForAuth = false;
 let cachedQueueKey = '';
 let cachedNext: NextResponse | null = null;
 let cachedLyrics: { browseId: string; text: string; source: string } | null = null;
+const lyricsAvailCache = new Map<string, string>();
+const lyricsAvailPending = new Set<string>();
+let lastNextAttemptKey = '';
+let railUserCollapsed = false;
+let lastRailArtwork = '';
+let lastRailQueueSig = '';
 let renderSeq = 0;
 let volDragging = false;
 let volLockUntil = 0;
@@ -134,9 +159,193 @@ let sleepState: {
 } = { mode: 'off', endsAt: 0, trackVideoId: '' };
 const SEARCH_HISTORY_KEY = 'ytm_search_history';
 const PINNED_PLAYLISTS_KEY = 'ytm_pinned_playlists';
+const RECENT_PLAYLISTS_KEY = 'ytm_recent_playlists_v1';
+const PLAY_STATS_KEY = 'ytm_play_stats_v1';
 const MAX_LOCAL_HISTORY = 20;
+const MAX_RECENT_PLAYLISTS = 16;
+const MAX_PLAY_STATS = 120;
 let cachedCloudHistory: SearchSuggestion[] | null = null;
 let cachedSidebarItems: MediaItem[] = [];
+let justDraggedUntil = 0;
+
+interface PlayStatEntry {
+  videoId: string;
+  title: string;
+  subtitle: string;
+  thumbnail: string;
+  playlistId: string;
+  count: number;
+  lastPlayedAt: number;
+}
+
+let activePlayVideoId = '';
+let activePlayAccumMs = 0;
+let activePlayLastTickAt = 0;
+let activePlayRecorded = false;
+let activePlayMeta: Omit<PlayStatEntry, 'count' | 'lastPlayedAt'> | null = null;
+
+function readRecentPlaylistIds(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_PLAYLISTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentPlaylistId(playlistId: string) {
+  if (!playlistId) return;
+  try {
+    const next = [playlistId, ...readRecentPlaylistIds().filter((id) => id !== playlistId)].slice(
+      0,
+      MAX_RECENT_PLAYLISTS
+    );
+    localStorage.setItem(RECENT_PLAYLISTS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readPlayStats(): Record<string, PlayStatEntry> {
+  try {
+    const raw = localStorage.getItem(PLAY_STATS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, PlayStatEntry>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePlayStats(stats: Record<string, PlayStatEntry>) {
+  try {
+    const entries = Object.values(stats)
+      .sort((a, b) => b.count - a.count || b.lastPlayedAt - a.lastPlayedAt)
+      .slice(0, MAX_PLAY_STATS);
+    const trimmed: Record<string, PlayStatEntry> = {};
+    for (const entry of entries) trimmed[entry.videoId] = entry;
+    localStorage.setItem(PLAY_STATS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function commitPlayStat(meta: Omit<PlayStatEntry, 'count' | 'lastPlayedAt'>) {
+  if (!meta.videoId || !meta.title) return;
+  const stats = readPlayStats();
+  const prev = stats[meta.videoId];
+  stats[meta.videoId] = {
+    videoId: meta.videoId,
+    title: meta.title || prev?.title || '',
+    subtitle: meta.subtitle || prev?.subtitle || '',
+    thumbnail: meta.thumbnail || prev?.thumbnail || '',
+    playlistId: meta.playlistId || prev?.playlistId || '',
+    count: (prev?.count || 0) + 1,
+    lastPlayedAt: Date.now(),
+  };
+  writePlayStats(stats);
+}
+
+function recordPlaySessionTick(pb: PlaybackState) {
+  const now = Date.now();
+  const isTrackActive = Boolean(pb.videoId && pb.title && !pb.title.startsWith('Skipping ad'));
+
+  if (pb.videoId !== activePlayVideoId) {
+    if (activePlayMeta && !activePlayRecorded && activePlayAccumMs >= 3000) {
+      commitPlayStat(activePlayMeta);
+    }
+    activePlayVideoId = pb.videoId || '';
+    activePlayAccumMs = 0;
+    activePlayLastTickAt = now;
+    activePlayRecorded = false;
+    activePlayMeta = isTrackActive
+      ? {
+          videoId: pb.videoId,
+          title: pb.title,
+          subtitle: pb.artist || '',
+          thumbnail: pb.artwork || '',
+          playlistId: pb.playlistId || '',
+        }
+      : null;
+    return;
+  }
+
+  if (!isTrackActive) {
+    activePlayLastTickAt = now;
+    return;
+  }
+
+  activePlayMeta = {
+    videoId: pb.videoId,
+    title: pb.title,
+    subtitle: pb.artist || activePlayMeta?.subtitle || '',
+    thumbnail: pb.artwork || activePlayMeta?.thumbnail || '',
+    playlistId: pb.playlistId || activePlayMeta?.playlistId || '',
+  };
+
+  if (pb.isPlaying) {
+    const dt = Math.min(Math.max(now - activePlayLastTickAt, 0), 3000);
+    activePlayAccumMs += dt;
+    if (!activePlayRecorded && activePlayAccumMs >= 8000) {
+      activePlayRecorded = true;
+      commitPlayStat(activePlayMeta);
+    }
+  }
+  activePlayLastTickAt = now;
+}
+
+function buildFrequentHomeShelf(homeRes: BrowseResponse): MediaShelf | null {
+  const stats = readPlayStats();
+  const rankedStats = Object.values(stats)
+    .filter((entry) => entry.videoId && entry.title)
+    .sort((a, b) => b.count - a.count || b.lastPlayedAt - a.lastPlayedAt);
+
+  const items: MediaItem[] = [];
+  const seen = new Set<string>();
+  const historyMap = new Map<string, MediaItem>();
+  for (const h of homeRes.historySongs || []) {
+    if (h.videoId && !historyMap.has(h.videoId)) historyMap.set(h.videoId, h);
+  }
+
+  for (const entry of rankedStats) {
+    if (items.length >= 12) break;
+    if (seen.has(entry.videoId)) continue;
+    seen.add(entry.videoId);
+    const hist = historyMap.get(entry.videoId);
+    const baseSub = entry.subtitle || hist?.subtitle || 'Song';
+    items.push({
+      kind: 'song',
+      title: entry.title,
+      subtitle: entry.count > 1 ? `${baseSub} • Played ${entry.count}×` : baseSub,
+      thumbnail: entry.thumbnail || hist?.thumbnail || '',
+      videoId: entry.videoId,
+      playlistId: entry.playlistId || hist?.playlistId || '',
+      browseId: '',
+      params: '',
+      duration: hist?.duration || '',
+    });
+  }
+
+  for (const h of homeRes.historySongs || []) {
+    if (items.length >= 12) break;
+    if (!h.videoId || seen.has(h.videoId)) continue;
+    seen.add(h.videoId);
+    items.push({
+      ...h,
+      kind: 'song',
+      subtitle: h.subtitle || 'Recently played',
+    });
+  }
+
+  if (items.length === 0) return null;
+  return {
+    title: 'Frequently Played',
+    layout: 'grid',
+    items,
+  };
+}
 
 interface PinnedPlaylist {
   browseId: string;
@@ -249,6 +458,160 @@ function updateNavUI() {
       route.kind === 'browse' && Boolean(route.browseId) && node.dataset.browse === route.browseId
     );
   });
+  updatePlayerLyricsButton();
+}
+
+function updatePlayerLyricsButton() {
+  const vid = currentPlayback.videoId;
+  const isTrack =
+    currentPlayback.isReady &&
+    Boolean(vid) &&
+    !currentPlayback.title?.startsWith('Skipping ad');
+  const hasLyrics = isTrack && Boolean(lyricsAvailCache.get(vid));
+  pbLyricsBtn.classList.toggle('hidden', !hasLyrics);
+  const route = currentRoute();
+  const inStage = route.kind === 'stage' && (!appRoot.dataset.mode || appRoot.dataset.mode === 'normal');
+  pbLyricsBtn.classList.toggle('active', hasLyrics && inStage && stageTab === 'lyrics');
+  pbQueueBtn.classList.toggle('active', inStage && stageTab === 'queue');
+  renderNowPlayingRail();
+}
+
+function renderNowPlayingRail() {
+  const vid = currentPlayback.videoId;
+  const hasTrack =
+    currentPlayback.isReady &&
+    Boolean(vid) &&
+    !currentPlayback.title?.startsWith('Skipping ad');
+  const route = currentRoute();
+  const inNormal = !appRoot.dataset.mode || appRoot.dataset.mode === 'normal';
+  const onFullStage = route.kind === 'stage';
+  const showRail = hasTrack && inNormal && !onFullStage && !railUserCollapsed;
+
+  stageSplit.classList.toggle('rail-open', showRail);
+  nowPlayingRail.setAttribute('aria-hidden', String(!showRail));
+  pbRailBtn.classList.toggle('hidden', !hasTrack);
+  pbRailBtn.classList.toggle('active', showRail);
+  pbRailBtn.disabled = onFullStage;
+
+  if (!hasTrack) {
+    lastRailArtwork = '';
+    if (lastRailQueueSig !== 'none') {
+      lastRailQueueSig = 'none';
+      npRailQueueList.replaceChildren();
+    }
+    return;
+  }
+
+  npRailContext.textContent = currentPlayback.albumTitle || 'Now Playing';
+  const safeArt = safeImgUrl(currentPlayback.artwork);
+  if (safeArt !== lastRailArtwork) {
+    lastRailArtwork = safeArt;
+    if (safeArt) {
+      npRailCover.src = safeArt;
+      npRailCover.classList.remove('hidden');
+      npRailCoverFallback.classList.add('hidden');
+    } else {
+      npRailCover.removeAttribute('src');
+      npRailCover.classList.add('hidden');
+      npRailCoverFallback.classList.remove('hidden');
+    }
+  }
+
+  npRailTitle.textContent = currentPlayback.title || 'Now Playing';
+  npRailArtist.textContent = currentPlayback.artist || '';
+  npRailArtist.classList.toggle('clickable', Boolean(currentPlayback.artist));
+  npRailArtist.title = currentPlayback.artist ? `Open artist: ${currentPlayback.artist}` : '';
+  npRailLike.classList.toggle('active', currentPlayback.isLiked);
+  npRailLyrics.classList.toggle('hidden', !lyricsAvailCache.get(vid));
+
+  const key = `${vid}|${currentPlayback.playlistId}`;
+  const queueReady = Boolean(cachedNext && cachedQueueKey === key);
+  const allTracks = queueReady && cachedNext ? cachedNext.tracks : [];
+  let curIdx = allTracks.findIndex((t) => t.selected);
+  if (curIdx < 0) curIdx = allTracks.findIndex((t) => t.videoId === vid);
+  const upcoming = (curIdx >= 0 ? allTracks.slice(curIdx + 1) : allTracks).slice(0, 3);
+
+  const sig = !queueReady
+    ? `loading:${key}`
+    : upcoming.length > 0
+      ? upcoming.map((t) => `${t.videoId}:${t.queueIndex ?? ''}:${t.title}`).join('|')
+      : `empty:${key}`;
+  if (sig === lastRailQueueSig) return;
+  lastRailQueueSig = sig;
+
+  if (!queueReady) {
+    npRailQueueList.replaceChildren(makeEl('div', 'np-rail-q-empty', 'Loading Up Next...'));
+    return;
+  }
+  if (upcoming.length === 0) {
+    npRailQueueList.replaceChildren(makeEl('div', 'np-rail-q-empty', 'End of queue'));
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const tr of upcoming) {
+    const row = makeEl('button', 'np-rail-q-item');
+    row.type = 'button';
+    row.title = [tr.title, tr.artist].filter(Boolean).join(' — ');
+
+    const thumb = makeEl('span', 'np-rail-q-thumb');
+    const thumbUrl = safeImgUrl(tr.thumbnail);
+    if (thumbUrl) {
+      const img = makeEl('img');
+      img.src = thumbUrl;
+      img.alt = '';
+      img.loading = 'lazy';
+      thumb.append(img);
+    } else {
+      thumb.textContent = '♪';
+    }
+
+    const meta = makeEl('div', 'np-rail-q-meta');
+    meta.append(
+      makeEl('div', 'np-rail-q-title', tr.title || 'Track'),
+      makeEl('div', 'np-rail-q-artist', tr.artist || '')
+    );
+
+    row.append(thumb, meta);
+    row.addEventListener('click', () => {
+      if (tr.queueIndex !== undefined) {
+        const idx = tr.queueIndex;
+        void api
+          .selectQueueItem(idx)
+          .catch(() => void api.playMedia(tr.videoId, tr.playlistId || currentPlayback.playlistId));
+      } else {
+        void api.playMedia(tr.videoId, tr.playlistId || currentPlayback.playlistId);
+      }
+    });
+    frag.append(row);
+  }
+  npRailQueueList.replaceChildren(frag);
+}
+
+async function ensureLyricsAvailability(videoId: string, playlistId = '') {
+  if (!videoId) return;
+  const key = `${videoId}|${playlistId}`;
+  if (cachedNext && cachedQueueKey === key) {
+    lyricsAvailCache.set(videoId, cachedNext.lyricsBrowseId || '');
+    updatePlayerLyricsButton();
+    return;
+  }
+  if (lyricsAvailPending.has(key) || (lastNextAttemptKey === key && lyricsAvailCache.has(videoId))) return;
+  lastNextAttemptKey = key;
+  lyricsAvailPending.add(key);
+  try {
+    const next = await api.fetchNext(videoId, playlistId);
+    cachedNext = next;
+    cachedQueueKey = key;
+    lyricsAvailCache.set(videoId, next.lyricsBrowseId || '');
+    if (currentPlayback.videoId === videoId) {
+      updatePlayerLyricsButton();
+    }
+  } catch {
+    if (lastNextAttemptKey === key) lastNextAttemptKey = '';
+  } finally {
+    lyricsAvailPending.delete(key);
+  }
 }
 
 function navigateTo(entry: RouteEntry) {
@@ -286,6 +649,7 @@ function goForward(): boolean {
 }
 
 function openItem(item: MediaItem, fallbackPlaylistId = '') {
+  if (Date.now() < justDraggedUntil) return;
   if (item.videoId && item.kind === 'song') {
     void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId);
     return;
@@ -305,6 +669,7 @@ function openItem(item: MediaItem, fallbackPlaylistId = '') {
 }
 
 function renderSkeleton(title: string, sub = 'Loading from your YouTube Music session...') {
+  mainStage.classList.remove('browse-filtered');
   mainStage.replaceChildren();
   const hdr = makeEl('div', 'view-header');
   const left = makeEl('div');
@@ -328,12 +693,54 @@ function renderErrorState(title: string, msg: string, retry: () => void) {
   mainStage.append(box);
 }
 
+const CTX_ICON_TRASH =
+  '<svg viewBox="0 0 16 16"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5v8a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-8"/></svg>';
+const CTX_ICON_UP =
+  '<svg viewBox="0 0 16 16"><path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/></svg>';
+const CTX_ICON_DOWN =
+  '<svg viewBox="0 0 16 16"><path d="M8 3.5v9M4.5 9 8 12.5 11.5 9"/></svg>';
+const CTX_ICON_LEFT =
+  '<svg viewBox="0 0 16 16"><path d="M12.5 8h-9M7 4.5 3.5 8 7 11.5"/></svg>';
+const CTX_ICON_RIGHT =
+  '<svg viewBox="0 0 16 16"><path d="M3.5 8h9M9 4.5 12.5 8 9 11.5"/></svg>';
+const CTX_ICON_GRIP =
+  '<svg viewBox="0 0 16 16"><circle cx="5.5" cy="4" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="4" r="1.1" fill="currentColor" stroke="none"/><circle cx="5.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="5.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>';
+
 interface RemoveTrackConfig {
   playlistId: string;
   requireSetId: boolean;
+  canReorder?: boolean;
 }
 
-function buildMediaCard(item: MediaItem, fallbackPlaylistId = ''): HTMLDivElement {
+interface ReorderContext {
+  index: number;
+  total: number;
+  onMove: (toIndex: number) => void;
+}
+
+const playlistEditQueue = new Map<string, Promise<unknown>>();
+
+function enqueuePlaylistEdit<T>(playlistId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = playlistEditQueue.get(playlistId) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  playlistEditQueue.set(playlistId, next);
+  return next;
+}
+
+function canDeleteFromPlaylist(item: MediaItem, cfg?: RemoveTrackConfig): cfg is RemoveTrackConfig {
+  return Boolean(cfg && item.videoId && (!cfg.requireSetId || Boolean(item.setVideoId)));
+}
+
+function canReorderTrack(item: MediaItem, cfg?: RemoveTrackConfig): boolean {
+  return Boolean(cfg?.canReorder && !browseFilterText && item.videoId && item.setVideoId);
+}
+
+function buildMediaCard(
+  item: MediaItem,
+  fallbackPlaylistId = '',
+  removeConfig?: RemoveTrackConfig,
+  reorderCtx?: ReorderContext
+): HTMLDivElement {
   const card = makeEl('div', `media-card ${item.kind === 'artist' ? 'artist' : ''}`);
   card.setAttribute('role', 'button');
   card.tabIndex = 0;
@@ -347,6 +754,7 @@ function buildMediaCard(item: MediaItem, fallbackPlaylistId = ''): HTMLDivElemen
     img.src = safeThumb;
     img.loading = 'lazy';
     img.alt = '';
+    img.draggable = false;
     wrap.append(img);
   }
 
@@ -361,21 +769,75 @@ function buildMediaCard(item: MediaItem, fallbackPlaylistId = ''): HTMLDivElemen
     });
     wrap.append(fab);
   }
-  if (item.videoId) {
-    const addFab = makeEl('button', 'card-add-fab', '+');
-    addFab.type = 'button';
-    addFab.title = 'Add to playlist';
-    addFab.addEventListener('click', (e) => {
+
+  const canDelete = canDeleteFromPlaylist(item, removeConfig);
+  const canReorder = Boolean(reorderCtx && canReorderTrack(item, removeConfig));
+  if (canReorder && reorderCtx) {
+    card.classList.add('reorderable');
+    const bar = makeEl('div', 'card-reorder-bar');
+
+    const grip = makeEl('span', 'card-action-fab drag-grip');
+    grip.title = 'Drag to reorder';
+    grip.innerHTML = CTX_ICON_GRIP;
+    grip.addEventListener('click', (e) => e.stopPropagation());
+    bar.append(grip);
+
+    const prevBtn = makeEl('button', 'card-action-fab');
+    prevBtn.type = 'button';
+    prevBtn.title = 'Move backward';
+    prevBtn.disabled = reorderCtx.index <= 0;
+    prevBtn.innerHTML = CTX_ICON_LEFT;
+    prevBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      openAddToPlaylistModal({
-        videoId: item.videoId,
-        title: item.title,
-        artist: item.subtitle,
-        thumbnail: item.thumbnail,
-      });
+      if (reorderCtx.index > 0) reorderCtx.onMove(reorderCtx.index - 1);
     });
-    wrap.append(addFab);
+    bar.append(prevBtn);
+
+    const nextBtn = makeEl('button', 'card-action-fab');
+    nextBtn.type = 'button';
+    nextBtn.title = 'Move forward';
+    nextBtn.disabled = reorderCtx.index >= reorderCtx.total - 1;
+    nextBtn.innerHTML = CTX_ICON_RIGHT;
+    nextBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (reorderCtx.index < reorderCtx.total - 1) reorderCtx.onMove(reorderCtx.index + 1);
+    });
+    bar.append(nextBtn);
+    wrap.append(bar);
   }
+
+  if (item.videoId || canDelete) {
+    const topActions = makeEl('div', 'card-top-actions');
+    if (item.videoId) {
+      const addFab = makeEl('button', 'card-action-fab', '+');
+      addFab.type = 'button';
+      addFab.title = 'Add to playlist';
+      addFab.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openAddToPlaylistModal({
+          videoId: item.videoId,
+          title: item.title,
+          artist: item.subtitle,
+          thumbnail: item.thumbnail,
+        });
+      });
+      topActions.append(addFab);
+    }
+    if (canDelete && removeConfig) {
+      const rmFab = makeEl('button', 'card-action-fab danger');
+      rmFab.type = 'button';
+      rmFab.title =
+        removeConfig.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist';
+      rmFab.innerHTML = CTX_ICON_TRASH;
+      rmFab.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void handleRemoveFromPlaylist(removeConfig.playlistId, item);
+      });
+      topActions.append(rmFab);
+    }
+    wrap.append(topActions);
+  }
+
   if (isSong) wrap.append(buildEq('card-eq'));
 
   card.append(
@@ -387,7 +849,14 @@ function buildMediaCard(item: MediaItem, fallbackPlaylistId = ''): HTMLDivElemen
   card.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    openItemContextMenu(e.clientX, e.clientY, item, fallbackPlaylistId);
+    openItemContextMenu(
+      e.clientX,
+      e.clientY,
+      item,
+      fallbackPlaylistId,
+      removeConfig,
+      canReorder ? reorderCtx : undefined
+    );
   });
   card.addEventListener('keydown', (e) => {
     if (e.target === card && (e.key === 'Enter' || e.key === ' ')) {
@@ -403,13 +872,27 @@ function buildTrackRow(
   idx: number,
   fallbackPlaylistId = '',
   removeConfig?: RemoveTrackConfig,
-  onActivate?: () => void
+  onActivate?: () => void,
+  reorderCtx?: ReorderContext
 ): HTMLDivElement {
-  const row = makeEl('div', 'track-row');
+  const canDelete = canDeleteFromPlaylist(item, removeConfig);
+  const canReorder = Boolean(reorderCtx && canReorderTrack(item, removeConfig));
+  const row = makeEl(
+    'div',
+    `track-row${canReorder ? ' reorderable' : ''}${canDelete || canReorder ? ' editable-row' : ''}`
+  );
   row.setAttribute('role', 'button');
   row.tabIndex = 0;
   if (item.videoId) row.dataset.videoId = item.videoId;
   row.dataset.filterText = `${item.title} ${item.subtitle}`.toLowerCase();
+
+  if (canReorder) {
+    const grip = makeEl('span', 'drag-handle');
+    grip.title = 'Drag to reorder';
+    grip.innerHTML = CTX_ICON_GRIP;
+    grip.addEventListener('click', (e) => e.stopPropagation());
+    row.append(grip);
+  }
 
   const idxEl = makeEl('span', 'track-idx');
   idxEl.append(makeEl('span', 'idx-num', String(idx + 1)), buildEq());
@@ -418,6 +901,7 @@ function buildTrackRow(
   if (safeThumb) thumb.src = safeThumb;
   thumb.loading = 'lazy';
   thumb.alt = '';
+  thumb.draggable = false;
 
   const info = makeEl('div', 'track-info');
   info.append(
@@ -426,6 +910,28 @@ function buildTrackRow(
   );
 
   const actions = makeEl('div', 'row-actions');
+  if (canReorder && reorderCtx) {
+    const upBtn = makeEl('button', 'row-action-btn reorder-btn');
+    upBtn.type = 'button';
+    upBtn.title = 'Move backward';
+    upBtn.disabled = reorderCtx.index <= 0;
+    upBtn.innerHTML = CTX_ICON_UP;
+    upBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (reorderCtx.index > 0) reorderCtx.onMove(reorderCtx.index - 1);
+    });
+
+    const downBtn = makeEl('button', 'row-action-btn reorder-btn');
+    downBtn.type = 'button';
+    downBtn.title = 'Move forward';
+    downBtn.disabled = reorderCtx.index >= reorderCtx.total - 1;
+    downBtn.innerHTML = CTX_ICON_DOWN;
+    downBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (reorderCtx.index < reorderCtx.total - 1) reorderCtx.onMove(reorderCtx.index + 1);
+    });
+    actions.append(upBtn, downBtn);
+  }
   if (item.videoId) {
     const addBtn = makeEl('button', 'row-action-btn', '+');
     addBtn.type = 'button';
@@ -441,14 +947,12 @@ function buildTrackRow(
     });
     actions.append(addBtn);
   }
-  if (
-    removeConfig &&
-    item.videoId &&
-    (!removeConfig.requireSetId || Boolean(item.setVideoId))
-  ) {
-    const rmBtn = makeEl('button', 'row-action-btn danger', '×');
+  if (canDelete && removeConfig) {
+    const rmBtn = makeEl('button', 'row-action-btn danger');
     rmBtn.type = 'button';
-    rmBtn.title = 'Remove from playlist';
+    rmBtn.title =
+      removeConfig.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist';
+    rmBtn.innerHTML = CTX_ICON_TRASH;
     rmBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       void handleRemoveFromPlaylist(removeConfig.playlistId, item);
@@ -460,6 +964,7 @@ function buildTrackRow(
   row.append(idxEl, thumb, info, actions, dur);
 
   const activate = () => {
+    if (Date.now() < justDraggedUntil) return;
     if (onActivate) {
       onActivate();
     } else if (item.videoId) {
@@ -472,7 +977,14 @@ function buildTrackRow(
   row.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    openItemContextMenu(e.clientX, e.clientY, item, fallbackPlaylistId, removeConfig);
+    openItemContextMenu(
+      e.clientX,
+      e.clientY,
+      item,
+      fallbackPlaylistId,
+      removeConfig,
+      canReorder ? reorderCtx : undefined
+    );
   });
   row.addEventListener('keydown', (e) => {
     if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
@@ -481,6 +993,376 @@ function buildTrackRow(
     }
   });
   return row;
+}
+
+function attachPlaylistDragReorder(
+  container: HTMLElement,
+  itemSelector: string,
+  isGrid: boolean,
+  canDragAt: (index: number) => boolean,
+  onDropReorder: (fromIdx: number, toIdx: number) => void
+) {
+  container.addEventListener('pointerdown', (startEvent) => {
+    if (startEvent.button !== 0 || browseFilterText) return;
+    const rawTarget = startEvent.target as HTMLElement | null;
+    if (!rawTarget) return;
+    const onGrip = Boolean(rawTarget.closest('.drag-handle, .drag-grip'));
+    if (!onGrip && rawTarget.closest('button, a, input, select, textarea')) return;
+
+    const sourceEl = rawTarget.closest<HTMLElement>(itemSelector);
+    if (!sourceEl || sourceEl.parentElement !== container) return;
+    const items = Array.from(container.children).filter(
+      (el): el is HTMLElement => el instanceof HTMLElement && el.matches(itemSelector)
+    );
+    const fromIdx = items.indexOf(sourceEl);
+    if (fromIdx < 0 || items.length < 2 || !canDragAt(fromIdx)) return;
+
+    const startX = startEvent.clientX;
+    const startY = startEvent.clientY;
+    const startScrollTop = mainStage.scrollTop;
+    const threshold = onGrip ? 3 : 8;
+    let lastClientX = startX;
+    let lastClientY = startY;
+    let dragging = false;
+    let currentTargetIdx = fromIdx;
+    let initialRects: DOMRect[] = [];
+    let ghostEl: HTMLElement | null = null;
+    let scrollRaf = 0;
+
+    const computeTargetSlot = (clientX: number, adjY: number): number => {
+      if (initialRects.length === 0) return fromIdx;
+      let hitIdx = currentTargetIdx;
+
+      if (!isGrid) {
+        if (adjY <= initialRects[0].top) return 0;
+        if (adjY >= initialRects[initialRects.length - 1].bottom) return initialRects.length - 1;
+        let bestDist = Infinity;
+        for (let i = 0; i < initialRects.length; i++) {
+          const r = initialRects[i];
+          if (adjY >= r.top && adjY <= r.bottom) {
+            hitIdx = i;
+            break;
+          }
+          const dist = Math.abs(adjY - (r.top + r.height / 2));
+          if (dist < bestDist) {
+            bestDist = dist;
+            hitIdx = i;
+          }
+        }
+      } else {
+        let bestScore = Infinity;
+        for (let i = 0; i < initialRects.length; i++) {
+          const r = initialRects[i];
+          const inY = adjY >= r.top && adjY <= r.bottom;
+          const inX = clientX >= r.left && clientX <= r.right;
+          if (inX && inY) {
+            hitIdx = i;
+            break;
+          }
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const dyWeight = inY ? 0 : Math.abs(adjY - cy) * 2.5;
+          const dxWeight = Math.abs(clientX - cx);
+          const score = dyWeight + dxWeight;
+          if (score < bestScore) {
+            bestScore = score;
+            hitIdx = i;
+          }
+        }
+      }
+      return Math.max(0, Math.min(items.length - 1, hitIdx));
+    };
+
+    const applyPreviewTransforms = (targetIdx: number) => {
+      if (targetIdx === currentTargetIdx) return;
+      currentTargetIdx = targetIdx;
+      const order = items.map((_, i) => i).filter((i) => i !== fromIdx);
+      order.splice(currentTargetIdx, 0, fromIdx);
+      for (let slot = 0; slot < order.length; slot++) {
+        const origIdx = order[slot];
+        const dx = initialRects[slot].left - initialRects[origIdx].left;
+        const dy = initialRects[slot].top - initialRects[origIdx].top;
+        items[origIdx].style.transform =
+          dx === 0 && dy === 0 ? '' : `translate3d(${dx}px, ${dy}px, 0)`;
+      }
+    };
+
+    const ghostScale = isGrid ? 1.03 : 1.008;
+
+    const updateDragFrame = () => {
+      if (!dragging) return;
+      justDraggedUntil = Date.now() + 300;
+      if (ghostEl) {
+        const dx = lastClientX - startX;
+        const dy = lastClientY - startY;
+        ghostEl.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${ghostScale})`;
+      }
+      const adjY = lastClientY + (mainStage.scrollTop - startScrollTop);
+      applyPreviewTransforms(computeTargetSlot(lastClientX, adjY));
+    };
+
+    const tickEdgeScroll = () => {
+      if (!dragging) {
+        scrollRaf = 0;
+        return;
+      }
+      const stageRect = mainStage.getBoundingClientRect();
+      let delta = 0;
+      if (lastClientY < stageRect.top + 48) delta = -9;
+      else if (lastClientY > stageRect.bottom - 48) delta = 9;
+      if (delta !== 0) {
+        const before = mainStage.scrollTop;
+        mainStage.scrollTop += delta;
+        if (mainStage.scrollTop !== before) {
+          updateDragFrame();
+        }
+        scrollRaf = requestAnimationFrame(tickEdgeScroll);
+      } else {
+        scrollRaf = 0;
+      }
+    };
+
+    const beginDrag = () => {
+      dragging = true;
+      justDraggedUntil = Date.now() + 300;
+      initialRects = items.map((el) => el.getBoundingClientRect());
+      const srcRect = initialRects[fromIdx];
+
+      ghostEl = sourceEl.cloneNode(true) as HTMLElement;
+      ghostEl.classList.add('drag-ghost');
+      ghostEl.style.left = `${srcRect.left}px`;
+      ghostEl.style.top = `${srcRect.top}px`;
+      ghostEl.style.width = `${srcRect.width}px`;
+      ghostEl.style.height = `${srcRect.height}px`;
+      ghostEl.style.transform = `translate3d(0px, 0px, 0) scale(${ghostScale})`;
+      document.body.append(ghostEl);
+
+      sourceEl.classList.add('dragging-placeholder');
+      items.forEach((el) => el.classList.add('drag-shifting'));
+      document.body.classList.add('drag-reordering');
+      document.body.style.userSelect = 'none';
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      lastClientX = moveEvent.clientX;
+      lastClientY = moveEvent.clientY;
+      if (!dragging) {
+        if (Math.hypot(lastClientX - startX, lastClientY - startY) < threshold) return;
+        beginDrag();
+      }
+      updateDragFrame();
+      if (!scrollRaf) {
+        const stageRect = mainStage.getBoundingClientRect();
+        if (lastClientY < stageRect.top + 48 || lastClientY > stageRect.bottom - 48) {
+          scrollRaf = requestAnimationFrame(tickEdgeScroll);
+        }
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') finish(false);
+    };
+
+    const finish = (applyDrop: boolean) => {
+      if (scrollRaf) {
+        cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onCancel);
+
+      if (dragging) {
+        ghostEl?.remove();
+        ghostEl = null;
+        sourceEl.classList.remove('dragging-placeholder');
+        items.forEach((el) => {
+          el.classList.remove('drag-shifting');
+          el.style.transform = '';
+        });
+        document.body.classList.remove('drag-reordering');
+        document.body.style.userSelect = '';
+        justDraggedUntil = Date.now() + 260;
+        if (applyDrop && currentTargetIdx !== fromIdx) {
+          onDropReorder(fromIdx, currentTargetIdx);
+        }
+      }
+    };
+
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onCancel);
+  });
+}
+
+async function movePlaylistTrackInShelf(
+  shelf: MediaShelf,
+  fromIdx: number,
+  toIdx: number,
+  fallbackPlaylistId: string,
+  trackLayout: TrackLayout,
+  editConfig: RemoveTrackConfig,
+  renderItems: (animateFlip?: boolean) => void,
+  animateFlip = true
+) {
+  if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || toIdx >= shelf.items.length) return;
+  const moved = shelf.items[fromIdx];
+  if (!moved?.setVideoId) {
+    showToast('Track cannot be reordered here (missing playlist entry ID)', true);
+    return;
+  }
+
+  const playlistId = editConfig.playlistId || fallbackPlaylistId;
+  await enqueuePlaylistEdit(playlistId, async () => {
+    const currentFrom = shelf.items.indexOf(moved);
+    if (currentFrom < 0) return;
+    const boundedTo = Math.max(0, Math.min(shelf.items.length - 1, toIdx));
+    if (currentFrom === boundedTo) return;
+
+    const prevItems = shelf.items.slice();
+    const nextItems = shelf.items.slice();
+    nextItems.splice(currentFrom, 1);
+    nextItems.splice(boundedTo, 0, moved);
+
+    let successorSetVideoId = '';
+    for (let i = boundedTo + 1; i < nextItems.length; i++) {
+      if (nextItems[i]?.setVideoId) {
+        successorSetVideoId = nextItems[i].setVideoId || '';
+        break;
+      }
+    }
+
+    shelf.items = nextItems;
+    renderItems(animateFlip);
+    refreshPlayingMarks();
+
+    try {
+      await api.moveInPlaylist(playlistId, moved.setVideoId!, successorSetVideoId);
+      const countEl = mainStage.querySelector<HTMLSpanElement>('#browse-filter-count');
+      if (browseFilterText && countEl) {
+        applyBrowseFilter(mainStage, browseFilterText, countEl);
+      }
+      void trackLayout;
+    } catch (err) {
+      shelf.items = prevItems;
+      renderItems(true);
+      refreshPlayingMarks();
+      showToast(String(err), true);
+    }
+  });
+}
+
+function renderShelfBody(
+  bodyHost: HTMLElement,
+  shelf: MediaShelf,
+  fallbackPlaylistId: string,
+  trackLayout: TrackLayout,
+  removeConfig?: RemoveTrackConfig
+) {
+  let renderedNodes = new Map<MediaItem, HTMLElement>();
+
+  const renderItems = (animateFlip = false) => {
+    const prevRects = new Map<MediaItem, DOMRect>();
+    if (animateFlip) {
+      for (const [item, node] of renderedNodes.entries()) {
+        if (node.isConnected) prevRects.set(item, node.getBoundingClientRect());
+      }
+    }
+
+    bodyHost.replaceChildren();
+    const isGrid = !(shelf.layout === 'list' && trackLayout === 'list');
+    const listEl = makeEl('div', isGrid ? 'card-grid' : 'track-list');
+    const nextNodes = new Map<MediaItem, HTMLElement>();
+
+    shelf.items.forEach((item, idx) => {
+      const reorderCtx: ReorderContext | undefined =
+        removeConfig?.canReorder && !browseFilterText && item.videoId && item.setVideoId
+          ? {
+              index: idx,
+              total: shelf.items.length,
+              onMove: (toIdx: number) =>
+                void movePlaylistTrackInShelf(
+                  shelf,
+                  idx,
+                  toIdx,
+                  fallbackPlaylistId,
+                  trackLayout,
+                  removeConfig,
+                  renderItems,
+                  true
+                ),
+            }
+          : undefined;
+
+      const node = isGrid
+        ? buildMediaCard(item, fallbackPlaylistId, removeConfig, reorderCtx)
+        : buildTrackRow(item, idx, fallbackPlaylistId, removeConfig, undefined, reorderCtx);
+      nextNodes.set(item, node);
+      listEl.append(node);
+    });
+
+    if (removeConfig?.canReorder && !browseFilterText) {
+      attachPlaylistDragReorder(
+        listEl,
+        isGrid ? '.media-card' : '.track-row',
+        isGrid,
+        (idx) => Boolean(shelf.items[idx]?.setVideoId),
+        (fromIdx, toIdx) =>
+          void movePlaylistTrackInShelf(
+            shelf,
+            fromIdx,
+            toIdx,
+            fallbackPlaylistId,
+            trackLayout,
+            removeConfig,
+            renderItems,
+            false
+          )
+      );
+    }
+
+    renderedNodes = nextNodes;
+    bodyHost.append(listEl);
+    refreshPlayingMarks();
+
+    if (animateFlip && prevRects.size > 0) {
+      const animated: HTMLElement[] = [];
+      for (const [item, node] of nextNodes.entries()) {
+        const prev = prevRects.get(item);
+        if (!prev) continue;
+        const curr = node.getBoundingClientRect();
+        const dx = prev.left - curr.left;
+        const dy = prev.top - curr.top;
+        if (dx !== 0 || dy !== 0) {
+          node.style.transition = 'none';
+          node.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+          animated.push(node);
+        }
+      }
+      if (animated.length > 0) {
+        void listEl.offsetHeight;
+        requestAnimationFrame(() => {
+          for (const node of animated) {
+            node.classList.add('drag-shifting');
+            node.style.transition = '';
+            node.style.transform = '';
+          }
+          window.setTimeout(() => {
+            for (const node of animated) node.classList.remove('drag-shifting');
+          }, 210);
+        });
+      }
+    }
+  };
+
+  renderItems();
 }
 
 function renderShelves(
@@ -494,19 +1376,9 @@ function renderShelves(
     const sec = makeEl('section', 'shelf');
     const head = makeEl('div', 'shelf-head');
     head.append(makeEl('h2', 'shelf-title', shelf.title));
-    sec.append(head);
-
-    if (shelf.layout === 'list' && trackLayout === 'list') {
-      const list = makeEl('div', 'track-list');
-      shelf.items.forEach((item, i) =>
-        list.append(buildTrackRow(item, i, fallbackPlaylistId, removeConfig))
-      );
-      sec.append(list);
-    } else {
-      const grid = makeEl('div', 'card-grid');
-      shelf.items.forEach((item) => grid.append(buildMediaCard(item, fallbackPlaylistId)));
-      sec.append(grid);
-    }
+    const bodyHost = makeEl('div', 'shelf-body');
+    sec.append(head, bodyHost);
+    renderShelfBody(bodyHost, shelf, fallbackPlaylistId, trackLayout, removeConfig);
     container.append(sec);
   }
   refreshPlayingMarks();
@@ -601,11 +1473,13 @@ async function renderHomeOrExplore(kind: 'home' | 'explore', seq: number) {
       mainStage.append(hero);
     }
 
-    if (res.shelves.length === 0) {
+    const frequentShelf = kind === 'home' ? buildFrequentHomeShelf(res) : null;
+    const displayShelves = frequentShelf ? [frequentShelf, ...res.shelves] : res.shelves;
+    if (displayShelves.length === 0) {
       const empty = makeEl('div', 'empty-state', 'No shelves returned yet. Try signing in or reloading.');
       mainStage.append(empty);
     } else {
-      renderShelves(mainStage, res.shelves);
+      renderShelves(mainStage, displayShelves);
     }
   } catch (err) {
     if (seq !== renderSeq) return;
@@ -687,6 +1561,7 @@ function openArtistTarget(name: string, browseId?: string) {
 
 function applyBrowseFilter(container: HTMLElement, query: string, countEl: HTMLSpanElement) {
   const q = query.trim().toLowerCase();
+  container.classList.toggle('browse-filtered', Boolean(q));
   const shelves = container.querySelectorAll<HTMLElement>('.shelf');
   let total = 0;
   let visible = 0;
@@ -791,9 +1666,9 @@ async function renderBrowse(route: RouteEntry, seq: number) {
       listId && (res.meta?.editable || listId.startsWith('PL'))
     );
     const removeConfig: RemoveTrackConfig | undefined = isEditablePlaylist
-      ? { playlistId: listId, requireSetId: true }
+      ? { playlistId: listId, requireSetId: true, canReorder: listId !== 'LM' }
       : listId === 'LM'
-        ? { playlistId: 'LM', requireSetId: false }
+        ? { playlistId: 'LM', requireSetId: false, canReorder: false }
         : undefined;
     const displayPlaylistTitle = res.meta?.title || route.title || 'Playlist';
 
@@ -900,8 +1775,12 @@ async function renderBrowse(route: RouteEntry, seq: number) {
     } else {
       const totalItems = res.shelves.reduce((acc, s) => acc + s.items.length, 0);
       const hasList = res.shelves.some((s) => s.layout === 'list');
+      mainStage.classList.remove('browse-filtered');
       if (hasList || totalItems >= 2) {
         mainStage.append(buildBrowseToolbar(key, hasList));
+      } else if (browseFilterRouteKey !== key) {
+        browseFilterRouteKey = key;
+        browseFilterText = '';
       }
       renderShelves(mainStage, res.shelves, listId, browseView, removeConfig);
       if (browseFilterText) {
@@ -1254,10 +2133,12 @@ async function renderNowPlayingStage(seq: number) {
   const lTab = makeEl('button', `pivot-tab ${stageTab === 'lyrics' ? 'active' : ''}`, 'Lyrics');
   qTab.addEventListener('click', () => {
     stageTab = 'queue';
+    updatePlayerLyricsButton();
     void renderCurrentRoute();
   });
   lTab.addEventListener('click', () => {
     stageTab = 'lyrics';
+    updatePlayerLyricsButton();
     void renderCurrentRoute();
   });
   tabs.append(qTab, lTab);
@@ -1283,6 +2164,8 @@ async function renderNowPlayingStage(seq: number) {
       // Cache only on success so a failed fetch never serves the previous song's queue.
       cachedNext = next;
       cachedQueueKey = key;
+      lyricsAvailCache.set(currentPlayback.videoId, next.lyricsBrowseId || '');
+      updatePlayerLyricsButton();
     }
     if (seq !== renderSeq) return;
     panelBody.replaceChildren();
@@ -1338,6 +2221,8 @@ async function renderNowPlayingStage(seq: number) {
       }
       if (seq !== renderSeq) return;
       if (!cachedLyrics.text) {
+        lyricsAvailCache.set(currentPlayback.videoId, '');
+        updatePlayerLyricsButton();
         panelBody.append(makeEl('div', 'empty-state', 'No lyrics available for this track.'));
       } else {
         panelBody.append(makeEl('div', 'lyrics-body', cachedLyrics.text));
@@ -1797,6 +2682,7 @@ function renderPlayback(pb: PlaybackState) {
     repeat: repeatLocked ? prevRepeat : pb.repeat,
   };
   if (!repeatLocked) repeatLockUntil = 0;
+  recordPlaySessionTick(currentPlayback);
   if (marksChanged) refreshPlayingMarks();
 
   // Dynamic ambient artwork tint (JSON.stringify quotes and escapes the URL for CSS)
@@ -1902,6 +2788,10 @@ function renderPlayback(pb: PlaybackState) {
   if (pb.videoId && pb.videoId !== prevVideo && currentRoute().kind === 'stage') {
     void renderCurrentRoute();
   }
+  if (pb.isReady && pb.videoId && !pb.title?.startsWith('Skipping ad')) {
+    void ensureLyricsAvailability(pb.videoId, pb.playlistId);
+  }
+  updatePlayerLyricsButton();
 }
 
 function renderShellState(state: ShellState) {
@@ -1912,6 +2802,7 @@ function renderShellState(state: ShellState) {
   toggleAot.checked = state.alwaysOnTop;
   toggleAds.checked = state.minimizeAds;
   renderPlayback(state.playback);
+  renderNowPlayingRail();
 }
 
 // Playlist Save / Add Songs / Remove Helpers
@@ -1988,9 +2879,26 @@ function setBanner(
 
 function renderPlaylistModalOptions() {
   const filter = plModalFilter.value.trim().toLowerCase();
-  const filtered = filter
-    ? modalPlaylistOptions.filter((p) => p.title.toLowerCase().includes(filter))
-    : modalPlaylistOptions;
+  const filtered = (
+    filter
+      ? modalPlaylistOptions.filter((p) => p.title.toLowerCase().includes(filter))
+      : modalPlaylistOptions
+  ).slice();
+
+  const recentIds = readRecentPlaylistIds();
+  const recentRank = new Map<string, number>();
+  recentIds.forEach((id, idx) => recentRank.set(id, idx));
+  const lastUsedId = recentIds[0] || '';
+  if (recentRank.size > 0) {
+    const baseOrder = new Map<AddToPlaylistOption, number>();
+    filtered.forEach((p, idx) => baseOrder.set(p, idx));
+    filtered.sort((a, b) => {
+      const ra = recentRank.has(a.playlistId) ? recentRank.get(a.playlistId)! : Infinity;
+      const rb = recentRank.has(b.playlistId) ? recentRank.get(b.playlistId)! : Infinity;
+      if (ra !== rb) return ra - rb;
+      return (baseOrder.get(a) ?? 0) - (baseOrder.get(b) ?? 0);
+    });
+  }
 
   plModalList.replaceChildren();
   if (filtered.length === 0) {
@@ -2029,6 +2937,9 @@ function renderPlaylistModalOptions() {
       makeEl('div', 'modal-pl-sub', pl.subtitle || '')
     );
     row.append(thumbBox, info);
+    if (pl.playlistId === lastUsedId) {
+      row.append(makeEl('span', 'modal-pl-badge', 'Last used'));
+    }
     row.addEventListener('click', () => void commitAddToPlaylist(pl.playlistId, pl.title, false));
     plModalList.append(row);
   }
@@ -2055,6 +2966,7 @@ async function commitAddToPlaylist(
       return;
     }
     const trackTitle = activeModalTrack.title;
+    recordRecentPlaylistId(playlistId);
     closePlaylistModal();
     invalidateBrowseCache(playlistId);
     showToast(`Added "${trackTitle}" to "${playlistTitle}"`);
@@ -2186,6 +3098,7 @@ async function runAddSongsSearch(query: string) {
             return;
           }
           addBtn.textContent = '✓ Added';
+          recordRecentPlaylistId(target.playlistId);
           invalidateBrowseCache(target.playlistId);
           showToast(`Added "${item.title}" to "${target.title}"`);
         } catch (err) {
@@ -2208,13 +3121,45 @@ async function runAddSongsSearch(query: string) {
 
 async function handleRemoveFromPlaylist(playlistId: string, item: MediaItem) {
   if (!playlistId || !item.videoId) return;
-  try {
-    await api.removeFromPlaylist(playlistId, item.videoId, item.setVideoId || '');
-    invalidateBrowseCache(playlistId);
-    showToast(`Removed "${item.title}" from playlist`);
-  } catch (err) {
-    showToast(String(err), true);
-  }
+  await enqueuePlaylistEdit(playlistId, async () => {
+    try {
+      await api.removeFromPlaylist(playlistId, item.videoId, item.setVideoId || '');
+      const route = currentRoute();
+      const viewingTarget =
+        lastBrowse &&
+        route.kind === 'browse' &&
+        lastBrowse.key === `${route.browseId || ''}|${route.params || ''}` &&
+        ((playlistId === 'LM' && route.browseId === 'FEmusic_liked_videos') ||
+          route.browseId === `VL${playlistId}` ||
+          lastBrowse.res.meta?.playlistId === playlistId);
+
+      if (viewingTarget && lastBrowse) {
+        let removedOne = false;
+        for (const shelf of lastBrowse.res.shelves) {
+          const idx = shelf.items.findIndex((it) =>
+            item.setVideoId ? it.setVideoId === item.setVideoId : it.videoId === item.videoId
+          );
+          if (idx >= 0) {
+            shelf.items.splice(idx, 1);
+            removedOne = true;
+            break;
+          }
+        }
+        lastBrowse.res.shelves = lastBrowse.res.shelves.filter((s) => s.items.length > 0);
+        if (removedOne) {
+          reuseBrowseOnce = true;
+          void renderCurrentRoute();
+        } else {
+          invalidateBrowseCache(playlistId);
+        }
+      } else {
+        invalidateBrowseCache(playlistId);
+      }
+      showToast(`Removed "${item.title}" from playlist`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
 }
 
 plModalClose.addEventListener('click', closePlaylistModal);
@@ -2241,7 +3186,8 @@ plModalNewForm.addEventListener('submit', (e) => {
   plModalBanner.classList.add('hidden');
   void api
     .createPlaylist(name, privacy, track.videoId)
-    .then(() => {
+    .then((created) => {
+      if (created?.playlistId) recordRecentPlaylistId(created.playlistId);
       closePlaylistModal();
       void loadSidebarPlaylists();
       showToast(`Created "${name}" with "${track.title}"`);
@@ -2283,12 +3229,10 @@ const CTX_ICON_OPEN =
   '<svg viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10" rx="2"/><path d="M6 7h4M6 10h2.5"/></svg>';
 const CTX_ICON_COPY =
   '<svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="7.5" height="8" rx="1.5"/><path d="M3 10.5V4a1.5 1.5 0 0 1 1.5-1.5H10"/></svg>';
-const CTX_ICON_TRASH =
-  '<svg viewBox="0 0 16 16"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5v8a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-8"/></svg>';
-const CTX_ICON_UP =
-  '<svg viewBox="0 0 16 16"><path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/></svg>';
-const CTX_ICON_DOWN =
-  '<svg viewBox="0 0 16 16"><path d="M8 3.5v9M4.5 9 8 12.5 11.5 9"/></svg>';
+const CTX_ICON_TOP =
+  '<svg viewBox="0 0 16 16"><path d="M3.5 3h9M8 13V5.5M5 8.5 8 5.5l3 3"/></svg>';
+const CTX_ICON_BOTTOM =
+  '<svg viewBox="0 0 16 16"><path d="M3.5 13h9M8 3v7.5M5 7.5 8 10.5l3-3"/></svg>';
 
 function closeContextMenu() {
   contextMenu.classList.add('hidden');
@@ -2316,7 +3260,8 @@ function openItemContextMenu(
   clientY: number,
   item: MediaItem,
   fallbackPlaylistId = '',
-  removeConfig?: RemoveTrackConfig
+  removeConfig?: RemoveTrackConfig,
+  reorderCtx?: ReorderContext
 ) {
   closeSearchDropdown();
   closeSleepMenu();
@@ -2414,11 +3359,39 @@ function openItemContextMenu(
     }
   }
 
-  if (
-    removeConfig &&
-    item.videoId &&
-    (!removeConfig.requireSetId || Boolean(item.setVideoId))
-  ) {
+  if (reorderCtx && !browseFilterText && reorderCtx.total > 1) {
+    entries.push({ sep: true });
+    if (reorderCtx.index > 0) {
+      entries.push({
+        label: 'Move earlier',
+        icon: CTX_ICON_UP,
+        onClick: () => reorderCtx.onMove(reorderCtx.index - 1),
+      });
+    }
+    if (reorderCtx.index < reorderCtx.total - 1) {
+      entries.push({
+        label: 'Move later',
+        icon: CTX_ICON_DOWN,
+        onClick: () => reorderCtx.onMove(reorderCtx.index + 1),
+      });
+    }
+    if (reorderCtx.index > 1) {
+      entries.push({
+        label: 'Move to top',
+        icon: CTX_ICON_TOP,
+        onClick: () => reorderCtx.onMove(0),
+      });
+    }
+    if (reorderCtx.index < reorderCtx.total - 2) {
+      entries.push({
+        label: 'Move to bottom',
+        icon: CTX_ICON_BOTTOM,
+        onClick: () => reorderCtx.onMove(reorderCtx.total - 1),
+      });
+    }
+  }
+
+  if (canDeleteFromPlaylist(item, removeConfig)) {
     entries.push({
       label: removeConfig.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist',
       icon: CTX_ICON_TRASH,
@@ -2829,7 +3802,69 @@ pbSleep.addEventListener('click', (e) => {
   e.stopPropagation();
   openSleepMenu();
 });
-el('pb-queue-btn').addEventListener('click', () => {
+pbLyricsBtn.addEventListener('click', () => {
+  if (currentRoute().kind === 'stage') {
+    if (stageTab === 'lyrics' && historyIndex > 0) {
+      goBack();
+      return;
+    }
+    stageTab = 'lyrics';
+    updateNavUI();
+    void renderCurrentRoute();
+    return;
+  }
+  stageTab = 'lyrics';
+  navigateTo({ kind: 'stage' });
+});
+pbQueueBtn.addEventListener('click', () => {
+  if (currentRoute().kind === 'stage') {
+    if (stageTab === 'queue' && historyIndex > 0) {
+      goBack();
+      return;
+    }
+    stageTab = 'queue';
+    updateNavUI();
+    void renderCurrentRoute();
+    return;
+  }
+  stageTab = 'queue';
+  navigateTo({ kind: 'stage' });
+});
+pbRailBtn.addEventListener('click', () => {
+  if (currentRoute().kind === 'stage') return;
+  railUserCollapsed = !railUserCollapsed;
+  renderNowPlayingRail();
+});
+npRailCollapse.addEventListener('click', () => {
+  railUserCollapsed = true;
+  renderNowPlayingRail();
+});
+npRailCover.addEventListener('error', () => {
+  npRailCover.classList.add('hidden');
+  npRailCoverFallback.classList.remove('hidden');
+});
+npRailExpand.addEventListener('click', () => navigateTo({ kind: 'stage' }));
+npRailCoverBtn.addEventListener('click', () => navigateTo({ kind: 'stage' }));
+npRailTitle.addEventListener('click', () => navigateTo({ kind: 'stage' }));
+npRailArtist.addEventListener('click', () => {
+  if (!currentPlayback.artist) return;
+  openArtistTarget(currentPlayback.artist, currentPlayback.artistBrowseId);
+});
+npRailLike.addEventListener('click', () => void api.playerAction('like'));
+npRailAdd.addEventListener('click', () => {
+  if (!currentPlayback.videoId) return;
+  openAddToPlaylistModal({
+    videoId: currentPlayback.videoId,
+    title: currentPlayback.title || 'Current track',
+    artist: currentPlayback.artist,
+    thumbnail: currentPlayback.artwork,
+  });
+});
+npRailLyrics.addEventListener('click', () => {
+  stageTab = 'lyrics';
+  navigateTo({ kind: 'stage' });
+});
+npRailQueueOpen.addEventListener('click', () => {
   stageTab = 'queue';
   navigateTo({ kind: 'stage' });
 });

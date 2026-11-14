@@ -121,6 +121,8 @@ export const api = {
     ytmRpc<AddToPlaylistResult>('add_to_playlist', { playlistId, videoId, allowDuplicate }),
   removeFromPlaylist: (playlistId: string, videoId: string, setVideoId = '') =>
     ytmRpc<{ ok: boolean }>('remove_from_playlist', { playlistId, videoId, setVideoId }),
+  moveInPlaylist: (playlistId: string, setVideoId: string, successorSetVideoId = '') =>
+    ytmRpc<{ ok: boolean }>('move_in_playlist', { playlistId, setVideoId, successorSetVideoId }),
   createPlaylist: (
     title: string,
     privacyStatus: 'PRIVATE' | 'UNLISTED' | 'PUBLIC' = 'PRIVATE',
