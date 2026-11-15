@@ -1,12 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
-  AddToPlaylistOptionsResponse,
+   AddToPlaylistOptionsResponse,
   AddToPlaylistResult,
   BrowseResponse,
   CreatePlaylistResult,
   LyricsResponse,
   NextResponse,
+  QueueTrack,
   SearchSuggestionsResponse,
   ShellState,
   ViewMode,
@@ -90,8 +91,11 @@ export const api = {
   setViewMode: (mode: ViewMode) => invoke('set_view_mode', { mode }),
   toggleSettings: () => invoke('toggle_settings'),
   toggleAlwaysOnTop: () => invoke('toggle_always_on_top'),
-  updateSettings: (settings: { closeToTray?: boolean; minimizeAds?: boolean }) =>
-    invoke('update_settings', settings),
+  updateSettings: (settings: {
+    closeToTray?: boolean;
+    pauseOnTrayClose?: boolean;
+    minimizeAds?: boolean;
+  }) => invoke('update_settings', settings),
   windowAction: (action: 'minimize' | 'maximize' | 'close' | 'quit') =>
     invoke('window_action', { action }),
 
@@ -115,6 +119,10 @@ export const api = {
     ytmRpc<{ started: boolean; playlistId: string }>('start_radio', { videoId }),
   selectQueueItem: (index: number) =>
     ytmRpc<{ ok: boolean }>('select_queue_item', { index }),
+  removeQueueItem: (index: number) =>
+    ytmRpc<{ ok: boolean; tracks: QueueTrack[] }>('remove_queue_item', { index }),
+  moveQueueItem: (fromIndex: number, toIndex: number) =>
+    ytmRpc<{ ok: boolean; tracks: QueueTrack[] }>('move_queue_item', { fromIndex, toIndex }),
   getAddToPlaylistOptions: (videoId: string) =>
     ytmRpc<AddToPlaylistOptionsResponse>('add_to_playlist_options', { videoId }),
   addToPlaylist: (playlistId: string, videoId: string, allowDuplicate = false) =>

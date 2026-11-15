@@ -87,12 +87,31 @@ const pbRepeat = el<HTMLButtonElement>('pb-repeat');
 const pbCur = el<HTMLSpanElement>('pb-cur');
 const pbDur = el<HTMLSpanElement>('pb-dur');
 const pbSeekWrap = el<HTMLDivElement>('pb-seek-wrap');
+const pbSeekTooltip = el<HTMLDivElement>('pb-seek-tooltip');
 const pbSeekFill = el<HTMLDivElement>('pb-seek-fill');
 const pbMute = el<HTMLButtonElement>('pb-mute');
 const pbVolSlider = el<HTMLInputElement>('pb-vol-slider');
+const pbVolLabel = el<HTMLSpanElement>('pb-vol-label');
+
+function formatVolumeLabel(vol: number, isMuted: boolean): string {
+  if (isMuted || vol <= 0) return '0%';
+  const pct = Math.max(0, Math.min(100, vol * 100));
+  if (pct < 10 && Math.abs(pct - Math.round(pct)) >= 0.2) {
+    return `${pct.toFixed(1)}%`;
+  }
+  return `${Math.round(pct)}%`;
+}
+
+function syncVolumeUi(vol: number, isMuted: boolean) {
+  const sliderVal = isMuted ? 0 : Math.round(Math.max(0, Math.min(1, vol)) * 200) / 2;
+  pbMute.classList.toggle('active', isMuted || sliderVal === 0);
+  pbVolSlider.value = String(sliderVal);
+  pbVolLabel.textContent = formatVolumeLabel(vol, isMuted);
+}
 
 const settingsAuthStatus = el<HTMLDivElement>('settings-auth-status');
 const toggleTray = el<HTMLInputElement>('toggle-tray');
+const togglePauseTray = el<HTMLInputElement>('toggle-pause-tray');
 const toggleAot = el<HTMLInputElement>('toggle-aot');
 const toggleAds = el<HTMLInputElement>('toggle-ads');
 
@@ -141,10 +160,14 @@ const lyricsAvailPending = new Set<string>();
 let lastNextAttemptKey = '';
 let railUserCollapsed = false;
 let lastRailArtwork = '';
+let lastPbArtwork = '';
+let lastAvatarUrl = '';
 let lastRailQueueSig = '';
 let renderSeq = 0;
 let volDragging = false;
 let volLockUntil = 0;
+let seekDragging = false;
+let seekLockUntil = 0;
 let repeatLockUntil = 0;
 let lastBrowse: { key: string; res: BrowseResponse } | null = null;
 let reuseBrowseOnce = false;
@@ -550,8 +573,9 @@ function renderNowPlayingRail() {
 
   const frag = document.createDocumentFragment();
   for (const tr of upcoming) {
-    const row = makeEl('button', 'np-rail-q-item');
-    row.type = 'button';
+    const row = makeEl('div', 'np-rail-q-item');
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
     row.title = [tr.title, tr.artist].filter(Boolean).join(' — ');
 
     const thumb = makeEl('span', 'np-rail-q-thumb');
@@ -561,6 +585,10 @@ function renderNowPlayingRail() {
       img.src = thumbUrl;
       img.alt = '';
       img.loading = 'lazy';
+      img.addEventListener('error', () => {
+        img.remove();
+        thumb.textContent = '♪';
+      });
       thumb.append(img);
     } else {
       thumb.textContent = '♪';
@@ -573,7 +601,18 @@ function renderNowPlayingRail() {
     );
 
     row.append(thumb, meta);
-    row.addEventListener('click', () => {
+    if (tr.queueIndex !== undefined) {
+      const qIdx = tr.queueIndex;
+      const rmBtn = makeEl('button', 'np-rail-q-rm', '×');
+      rmBtn.type = 'button';
+      rmBtn.title = 'Remove from queue';
+      rmBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void handleRemoveQueueItem(qIdx, tr.title);
+      });
+      row.append(rmBtn);
+    }
+    const playUpcoming = () => {
       if (tr.queueIndex !== undefined) {
         const idx = tr.queueIndex;
         void api
@@ -581,6 +620,13 @@ function renderNowPlayingRail() {
           .catch(() => void api.playMedia(tr.videoId, tr.playlistId || currentPlayback.playlistId));
       } else {
         void api.playMedia(tr.videoId, tr.playlistId || currentPlayback.playlistId);
+      }
+    };
+    row.addEventListener('click', playUpcoming);
+    row.addEventListener('keydown', (e) => {
+      if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        playUpcoming();
       }
     });
     frag.append(row);
@@ -710,6 +756,8 @@ interface RemoveTrackConfig {
   playlistId: string;
   requireSetId: boolean;
   canReorder?: boolean;
+  removeLabel?: string;
+  onRemove?: () => void;
 }
 
 interface ReorderContext {
@@ -732,7 +780,12 @@ function canDeleteFromPlaylist(item: MediaItem, cfg?: RemoveTrackConfig): cfg is
 }
 
 function canReorderTrack(item: MediaItem, cfg?: RemoveTrackConfig): boolean {
-  return Boolean(cfg?.canReorder && !browseFilterText && item.videoId && item.setVideoId);
+  return Boolean(
+    cfg?.canReorder &&
+      !browseFilterText &&
+      item.videoId &&
+      (!cfg.requireSetId || Boolean(item.setVideoId))
+  );
 }
 
 function buildMediaCard(
@@ -827,11 +880,13 @@ function buildMediaCard(
       const rmFab = makeEl('button', 'card-action-fab danger');
       rmFab.type = 'button';
       rmFab.title =
-        removeConfig.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist';
+        removeConfig.removeLabel ||
+        (removeConfig.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist');
       rmFab.innerHTML = CTX_ICON_TRASH;
       rmFab.addEventListener('click', (e) => {
         e.stopPropagation();
-        void handleRemoveFromPlaylist(removeConfig.playlistId, item);
+        if (removeConfig.onRemove) removeConfig.onRemove();
+        else void handleRemoveFromPlaylist(removeConfig.playlistId, item);
       });
       topActions.append(rmFab);
     }
@@ -951,11 +1006,13 @@ function buildTrackRow(
     const rmBtn = makeEl('button', 'row-action-btn danger');
     rmBtn.type = 'button';
     rmBtn.title =
-      removeConfig.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist';
+      removeConfig.removeLabel ||
+      (removeConfig.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist');
     rmBtn.innerHTML = CTX_ICON_TRASH;
     rmBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      void handleRemoveFromPlaylist(removeConfig.playlistId, item);
+      if (removeConfig.onRemove) removeConfig.onRemove();
+      else void handleRemoveFromPlaylist(removeConfig.playlistId, item);
     });
     actions.append(rmBtn);
   }
@@ -1245,6 +1302,11 @@ async function movePlaylistTrackInShelf(
 
     try {
       await api.moveInPlaylist(playlistId, moved.setVideoId!, successorSetVideoId);
+      if (currentPlayback.playlistId === playlistId && currentPlayback.videoId) {
+        cachedQueueKey = '';
+        lastNextAttemptKey = '';
+        void ensureLyricsAvailability(currentPlayback.videoId, currentPlayback.playlistId);
+      }
       const countEl = mainStage.querySelector<HTMLSpanElement>('#browse-filter-count');
       if (browseFilterText && countEl) {
         applyBrowseFilter(mainStage, browseFilterText, countEl);
@@ -2088,6 +2150,54 @@ async function renderSearch(route: RouteEntry, seq: number) {
   }
 }
 
+async function handleRemoveQueueItem(queueIndex: number, title: string) {
+  await enqueuePlaylistEdit('__QUEUE__', async () => {
+    try {
+      const res = await api.removeQueueItem(queueIndex);
+      if (cachedNext) {
+        cachedNext = { ...cachedNext, tracks: res.tracks };
+      } else {
+        cachedQueueKey = '';
+        lastNextAttemptKey = '';
+      }
+      renderNowPlayingRail();
+      if (currentRoute().kind === 'stage' && stageTab === 'queue') {
+        void renderCurrentRoute();
+      }
+      showToast(`Removed "${title || 'Track'}" from queue`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
+}
+
+async function handleMoveQueueItem(fromListIdx: number, toListIdx: number) {
+  if (!cachedNext) return;
+  const fromTrack = cachedNext.tracks[fromListIdx];
+  const toTrack = cachedNext.tracks[toListIdx];
+  if (!fromTrack || !toTrack || fromTrack.queueIndex === undefined || toTrack.queueIndex === undefined) {
+    return;
+  }
+  const fromIndex = fromTrack.queueIndex;
+  const toIndex = toTrack.queueIndex;
+  if (fromIndex === toIndex) return;
+
+  await enqueuePlaylistEdit('__QUEUE__', async () => {
+    try {
+      const res = await api.moveQueueItem(fromIndex, toIndex);
+      if (cachedNext) {
+        cachedNext = { ...cachedNext, tracks: res.tracks };
+      }
+      renderNowPlayingRail();
+      if (currentRoute().kind === 'stage' && stageTab === 'queue') {
+        void renderCurrentRoute();
+      }
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
+}
+
 async function renderNowPlayingStage(seq: number) {
   mainStage.replaceChildren();
   const wrap = makeEl('div', 'stage-view');
@@ -2175,6 +2285,7 @@ async function renderNowPlayingStage(seq: number) {
       if (cachedNext.tracks.length === 0) {
         panelBody.append(makeEl('div', 'empty-state', 'Queue is empty.'));
       } else {
+        const total = cachedNext.tracks.length;
         cachedNext.tracks.forEach((tr, i) => {
           const item: MediaItem = {
             kind: 'song',
@@ -2189,23 +2300,49 @@ async function renderNowPlayingStage(seq: number) {
             artistBrowseId: tr.artistBrowseId,
             albumBrowseId: tr.albumBrowseId,
           };
+          const qIdx = tr.queueIndex;
+          const qRemoveCfg: RemoveTrackConfig | undefined =
+            qIdx !== undefined
+              ? {
+                  playlistId: '__QUEUE__',
+                  requireSetId: false,
+                  canReorder: true,
+                  removeLabel: 'Remove from queue',
+                  onRemove: () => void handleRemoveQueueItem(qIdx, tr.title),
+                }
+              : undefined;
+          const qReorderCtx: ReorderContext | undefined =
+            qIdx !== undefined
+              ? {
+                  index: i,
+                  total,
+                  onMove: (toIdx) => void handleMoveQueueItem(i, toIdx),
+                }
+              : undefined;
           const row = buildTrackRow(
             item,
             i,
             currentPlayback.playlistId,
-            undefined,
-            tr.queueIndex !== undefined
+            qRemoveCfg,
+            qIdx !== undefined
               ? () => {
-                  const idx = tr.queueIndex as number;
-                  void api.selectQueueItem(idx).catch(() =>
+                  void api.selectQueueItem(qIdx).catch(() =>
                     void api.playMedia(tr.videoId, tr.playlistId || currentPlayback.playlistId)
                   );
                 }
-              : undefined
+              : undefined,
+            qReorderCtx
           );
           if (tr.selected) row.classList.add('playing');
           list.append(row);
         });
+        attachPlaylistDragReorder(
+          list,
+          '.track-row',
+          false,
+          (idx) => cachedNext?.tracks[idx]?.queueIndex !== undefined,
+          (fromIdx, toIdx) => void handleMoveQueueItem(fromIdx, toIdx)
+        );
         panelBody.append(list);
         refreshPlayingMarks();
       }
@@ -2536,6 +2673,7 @@ function cycleRepeatAction() {
 function triggerShuffleAction() {
   void api.playerAction('shuffle');
   cachedQueueKey = '';
+  lastNextAttemptKey = '';
   for (const btn of [pbShuffle, miniShuffle]) btn.classList.add('shuffle-flash');
   if (shuffleFlashTimer !== null) window.clearTimeout(shuffleFlashTimer);
   shuffleFlashTimer = window.setTimeout(() => {
@@ -2543,9 +2681,14 @@ function triggerShuffleAction() {
     for (const btn of [pbShuffle, miniShuffle]) btn.classList.remove('shuffle-flash');
   }, 850);
   showToast('Queue shuffled');
-  if (currentRoute().kind === 'stage' && stageTab === 'queue') {
-    window.setTimeout(() => void renderCurrentRoute(), 180);
-  }
+  window.setTimeout(() => {
+    if (currentPlayback.videoId) {
+      void ensureLyricsAvailability(currentPlayback.videoId, currentPlayback.playlistId);
+    }
+    if (currentRoute().kind === 'stage' && stageTab === 'queue') {
+      void renderCurrentRoute();
+    }
+  }, 220);
 }
 
 function renderSleepUi() {
@@ -2686,8 +2829,9 @@ function renderPlayback(pb: PlaybackState) {
   if (marksChanged) refreshPlayingMarks();
 
   // Dynamic ambient artwork tint (JSON.stringify quotes and escapes the URL for CSS)
-  if (pb.artwork) {
-    ambientBg.style.backgroundImage = `url(${JSON.stringify(pb.artwork)})`;
+  const safeArt = safeImgUrl(pb.artwork);
+  if (safeArt) {
+    ambientBg.style.backgroundImage = `url(${JSON.stringify(safeArt)})`;
     ambientBg.style.opacity = '0.52';
   } else {
     ambientBg.style.backgroundImage = '';
@@ -2698,17 +2842,23 @@ function renderPlayback(pb: PlaybackState) {
   if (pb.isSignedIn) {
     sidebarAccountTitle.textContent = 'Google Account';
     sidebarAccountSub.textContent = 'Signed in • Switch';
-    if (pb.avatarUrl) {
-      sidebarAvatar.src = pb.avatarUrl;
-      sidebarAvatar.classList.remove('hidden');
-      sidebarAvatarPlaceholder.classList.add('hidden');
+    const safeAvatar = safeImgUrl(pb.avatarUrl);
+    if (safeAvatar) {
+      if (safeAvatar !== lastAvatarUrl) {
+        lastAvatarUrl = safeAvatar;
+        sidebarAvatar.src = safeAvatar;
+        sidebarAvatar.classList.remove('hidden');
+        sidebarAvatarPlaceholder.classList.add('hidden');
+      }
     } else {
+      lastAvatarUrl = '';
       sidebarAvatar.classList.add('hidden');
       sidebarAvatarPlaceholder.classList.remove('hidden');
       sidebarAvatarPlaceholder.textContent = '✓';
     }
     settingsAuthStatus.textContent = 'Signed in with Google Account';
   } else {
+    lastAvatarUrl = '';
     sidebarAccountTitle.textContent = 'Sign in';
     sidebarAccountSub.textContent = 'Connect Google Account';
     sidebarAvatar.classList.add('hidden');
@@ -2734,45 +2884,57 @@ function renderPlayback(pb: PlaybackState) {
   } else if (sleepState.mode === 'timed' && Date.now() >= sleepState.endsAt) {
     finishSleepTimer();
   }
-  if (pb.artwork) {
-    pbArt.src = pb.artwork;
-    pbArt.classList.remove('hidden');
-    pbArtPlaceholder.classList.add('hidden');
-  } else {
+  if (safeArt !== lastPbArtwork) {
+    lastPbArtwork = safeArt;
+    if (safeArt) {
+      pbArt.src = safeArt;
+      pbArt.classList.remove('hidden');
+      pbArtPlaceholder.classList.add('hidden');
+      miniArt.src = safeArt;
+      miniArt.classList.remove('hidden');
+      miniArtFallback.classList.add('hidden');
+      miniBackdrop.style.backgroundImage = `url(${JSON.stringify(safeArt)})`;
+    } else {
+      pbArt.removeAttribute('src');
+      pbArt.classList.add('hidden');
+      pbArtPlaceholder.classList.remove('hidden');
+      miniArt.removeAttribute('src');
+      miniArt.classList.add('hidden');
+      miniArtFallback.classList.remove('hidden');
+      miniBackdrop.style.backgroundImage = '';
+    }
+  } else if (!safeArt) {
     pbArt.classList.add('hidden');
     pbArtPlaceholder.classList.remove('hidden');
+    miniArt.classList.add('hidden');
+    miniArtFallback.classList.remove('hidden');
+    miniBackdrop.style.backgroundImage = '';
   }
   pbPlayIcon.innerHTML = playSvg(pb.isPlaying);
   pbLike.classList.toggle('active', pb.isLiked);
   pbAddPlaylist.disabled = !pb.videoId;
   if (!repeatLocked) applyRepeatUi(pb.repeat);
   if (!volLocked) {
-    pbMute.classList.toggle('active', pb.isMuted);
-    pbVolSlider.value = String(pb.isMuted ? 0 : Math.round(pb.volume * 100));
+    syncVolumeUi(pb.volume, pb.isMuted);
   }
 
+  const seekLocked = seekDragging || Date.now() < seekLockUntil;
   const pct = pb.duration > 0 ? Math.min(100, Math.max(0, (pb.currentTime / pb.duration) * 100)) : 0;
-  pbSeekFill.style.width = `${pct}%`;
-  pbCur.textContent = formatTime(pb.currentTime);
+  if (!seekLocked) {
+    pbSeekFill.style.width = `${pct}%`;
+    pbCur.textContent = formatTime(pb.currentTime);
+  }
   pbDur.textContent = formatTime(pb.duration);
 
   // Mini-player
   miniTitle.textContent = pb.title || 'Nothing playing';
   miniArtist.textContent = pb.artist || 'Pick a track to listen';
-  if (pb.artwork) {
-    miniArt.src = pb.artwork;
-    miniArt.classList.remove('hidden');
-    miniArtFallback.classList.add('hidden');
-    miniBackdrop.style.backgroundImage = `url(${JSON.stringify(pb.artwork)})`;
-  } else {
-    miniArt.classList.add('hidden');
-    miniArtFallback.classList.remove('hidden');
-    miniBackdrop.style.backgroundImage = '';
-  }
   miniLike.classList.toggle('liked', pb.isLiked);
   miniPlayIcon.innerHTML = playSvg(pb.isPlaying);
-  miniProgressFill.style.width = `${pct}%`;
-  miniTime.textContent = `${formatTime(pb.currentTime)} / ${formatTime(pb.duration)}`;
+  if (!seekLocked) {
+    miniProgressFill.style.width = `${pct}%`;
+    miniTime.textContent = `${formatTime(pb.currentTime)} / ${formatTime(pb.duration)}`;
+  }
 
   // Load once ytm becomes ready, and refresh when the user signs in. Only on those
   // transitions: playback events arrive every second or two.
@@ -2799,10 +2961,10 @@ function renderShellState(state: ShellState) {
   btnPin.classList.toggle('active', state.alwaysOnTop);
   miniPin.classList.toggle('active', state.alwaysOnTop);
   toggleTray.checked = state.closeToTray;
+  togglePauseTray.checked = Boolean(state.pauseOnTrayClose);
   toggleAot.checked = state.alwaysOnTop;
   toggleAds.checked = state.minimizeAds;
   renderPlayback(state.playback);
-  renderNowPlayingRail();
 }
 
 // Playlist Save / Add Songs / Remove Helpers
@@ -3155,6 +3317,11 @@ async function handleRemoveFromPlaylist(playlistId: string, item: MediaItem) {
       } else {
         invalidateBrowseCache(playlistId);
       }
+      if (currentPlayback.playlistId === playlistId && currentPlayback.videoId) {
+        cachedQueueKey = '';
+        lastNextAttemptKey = '';
+        void ensureLyricsAvailability(currentPlayback.videoId, currentPlayback.playlistId);
+      }
       showToast(`Removed "${item.title}" from playlist`);
     } catch (err) {
       showToast(String(err), true);
@@ -3392,11 +3559,17 @@ function openItemContextMenu(
   }
 
   if (canDeleteFromPlaylist(item, removeConfig)) {
+    const rmCfg = removeConfig;
     entries.push({
-      label: removeConfig.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist',
+      label:
+        rmCfg.removeLabel ||
+        (rmCfg.playlistId === 'LM' ? 'Remove from Liked Music' : 'Remove from playlist'),
       icon: CTX_ICON_TRASH,
       danger: true,
-      onClick: () => void handleRemoveFromPlaylist(removeConfig.playlistId, item),
+      onClick: () => {
+        if (rmCfg.onRemove) rmCfg.onRemove();
+        else void handleRemoveFromPlaylist(rmCfg.playlistId, item);
+      },
     });
   }
 
@@ -3778,9 +3951,23 @@ function toggleMuteAction() {
   const nextMuted = !currentPlayback.isMuted;
   volLockUntil = Date.now() + 600;
   currentPlayback.isMuted = nextMuted;
-  pbMute.classList.toggle('active', nextMuted);
-  pbVolSlider.value = String(nextMuted ? 0 : Math.round(currentPlayback.volume * 100));
+  if (!nextMuted && currentPlayback.volume <= 0) {
+    currentPlayback.volume = 0.05;
+    syncVolumeUi(currentPlayback.volume, false);
+    void api.setVolume(currentPlayback.volume, false);
+    return;
+  }
+  syncVolumeUi(currentPlayback.volume, nextMuted);
   void api.setVolume(undefined, nextMuted);
+}
+
+function applyVolumeFraction(nextVol: number) {
+  const clamped = Math.round(Math.max(0, Math.min(1, nextVol)) * 200) / 200;
+  volLockUntil = Date.now() + 600;
+  currentPlayback.volume = clamped;
+  currentPlayback.isMuted = clamped === 0;
+  syncVolumeUi(clamped, clamped === 0);
+  void api.setVolume(clamped, clamped === 0);
 }
 
 function seekByDelta(deltaSec: number) {
@@ -3842,6 +4029,19 @@ npRailCollapse.addEventListener('click', () => {
 npRailCover.addEventListener('error', () => {
   npRailCover.classList.add('hidden');
   npRailCoverFallback.classList.remove('hidden');
+});
+pbArt.addEventListener('error', () => {
+  pbArt.classList.add('hidden');
+  pbArtPlaceholder.classList.remove('hidden');
+});
+miniArt.addEventListener('error', () => {
+  miniArt.classList.add('hidden');
+  miniArtFallback.classList.remove('hidden');
+});
+sidebarAvatar.addEventListener('error', () => {
+  sidebarAvatar.classList.add('hidden');
+  sidebarAvatarPlaceholder.classList.remove('hidden');
+  sidebarAvatarPlaceholder.textContent = currentPlayback.isSignedIn ? '✓' : 'G';
 });
 npRailExpand.addEventListener('click', () => navigateTo({ kind: 'stage' }));
 npRailCoverBtn.addEventListener('click', () => navigateTo({ kind: 'stage' }));
@@ -3909,12 +4109,95 @@ el('pb-play').addEventListener('click', () => void api.playerAction('play_pause'
 el('pb-next').addEventListener('click', () => void api.playerAction('next'));
 pbRepeat.addEventListener('click', cycleRepeatAction);
 
-pbSeekWrap.addEventListener('click', (e) => {
-  if (currentPlayback.duration <= 0) return;
-  const rect = pbSeekWrap.getBoundingClientRect();
-  const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-  void api.seekTo(ratio * currentPlayback.duration);
-});
+function attachSeekScrubber(
+  wrapEl: HTMLElement,
+  onPreview: (ratio: number, sec: number, clientX: number, rect: DOMRect) => void,
+  onLeave: () => void
+) {
+  let activeDrag = false;
+  let lastRatio = 0;
+
+  const ratioFromClientX = (clientX: number) => {
+    const rect = wrapEl.getBoundingClientRect();
+    const ratio = rect.width > 0 ? Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)) : 0;
+    return { ratio, rect };
+  };
+
+  wrapEl.addEventListener('pointermove', (e) => {
+    if (currentPlayback.duration <= 0) {
+      onLeave();
+      return;
+    }
+    const { ratio, rect } = ratioFromClientX(e.clientX);
+    onPreview(ratio, ratio * currentPlayback.duration, e.clientX, rect);
+  });
+
+  wrapEl.addEventListener('pointerleave', () => {
+    if (!activeDrag) onLeave();
+  });
+
+  wrapEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || currentPlayback.duration <= 0) return;
+    e.preventDefault();
+    activeDrag = true;
+    seekDragging = true;
+    wrapEl.classList.add('scrubbing');
+
+    const applyMove = (clientX: number) => {
+      const { ratio, rect } = ratioFromClientX(clientX);
+      lastRatio = ratio;
+      const previewSec = ratio * currentPlayback.duration;
+      const pct = `${ratio * 100}%`;
+      pbSeekFill.style.width = pct;
+      pbCur.textContent = formatTime(previewSec);
+      miniProgressFill.style.width = pct;
+      miniTime.textContent = `${formatTime(previewSec)} / ${formatTime(currentPlayback.duration)}`;
+      onPreview(ratio, previewSec, clientX, rect);
+    };
+
+    applyMove(e.clientX);
+
+    const onMove = (me: PointerEvent) => applyMove(me.clientX);
+    const finish = (commit: boolean) => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      activeDrag = false;
+      seekDragging = false;
+      wrapEl.classList.remove('scrubbing');
+      onLeave();
+      if (commit && currentPlayback.duration > 0) {
+        const targetSec = lastRatio * currentPlayback.duration;
+        seekLockUntil = Date.now() + 700;
+        currentPlayback.currentTime = targetSec;
+        void api.seekTo(targetSec);
+      }
+    };
+    const onUp = (ue: PointerEvent) => {
+      applyMove(ue.clientX);
+      finish(true);
+    };
+    const onCancel = () => finish(false);
+
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+  });
+}
+
+attachSeekScrubber(
+  pbSeekWrap,
+  (_ratio, sec, clientX, rect) => {
+    pbSeekTooltip.textContent = formatTime(sec);
+    const relX = Math.max(18, Math.min(Math.max(18, rect.width - 18), clientX - rect.left));
+    pbSeekTooltip.style.left = `${relX}px`;
+    pbSeekTooltip.classList.remove('hidden');
+  },
+  () => {
+    pbSeekTooltip.classList.add('hidden');
+  }
+);
+attachSeekScrubber(miniProgressHit, () => {}, () => {});
 
 pbMute.addEventListener('click', toggleMuteAction);
 // Don't let playback updates move the thumb while the user drags or adjusts it.
@@ -3924,13 +4207,20 @@ window.addEventListener('pointerup', endVolDrag);
 window.addEventListener('pointercancel', endVolDrag);
 pbVolSlider.addEventListener('change', endVolDrag);
 pbVolSlider.addEventListener('input', () => {
-  const val = Number(pbVolSlider.value) / 100;
-  volLockUntil = Date.now() + 600;
-  currentPlayback.volume = val;
-  currentPlayback.isMuted = val === 0;
-  pbMute.classList.toggle('active', val === 0);
-  void api.setVolume(val, val === 0);
+  applyVolumeFraction(Number(pbVolSlider.value) / 100);
 });
+
+const onVolumeWheel = (e: WheelEvent) => {
+  e.preventDefault();
+  const dir = e.deltaY < 0 ? 1 : e.deltaY > 0 ? -1 : 0;
+  if (dir === 0) return;
+  const cur = currentPlayback.isMuted ? 0 : currentPlayback.volume;
+  const step = e.shiftKey || cur < 0.05 || (cur === 0.05 && dir < 0) ? 0.005 : cur < 0.2 ? 0.01 : 0.02;
+  applyVolumeFraction(cur + dir * step);
+};
+pbVolSlider.addEventListener('wheel', onVolumeWheel, { passive: false });
+pbMute.addEventListener('wheel', onVolumeWheel, { passive: false });
+pbVolLabel.addEventListener('wheel', onVolumeWheel, { passive: false });
 
 // Settings Events
 el('btn-settings-back').addEventListener('click', () => void api.setViewMode('normal'));
@@ -3940,6 +4230,9 @@ el('btn-settings-web').addEventListener('click', () => void api.navAction('open_
 el('btn-quit').addEventListener('click', () => void api.windowAction('quit'));
 toggleTray.addEventListener('change', () =>
   void api.updateSettings({ closeToTray: toggleTray.checked })
+);
+togglePauseTray.addEventListener('change', () =>
+  void api.updateSettings({ pauseOnTrayClose: togglePauseTray.checked })
 );
 toggleAds.addEventListener('change', () =>
   void api.updateSettings({ minimizeAds: toggleAds.checked })
@@ -3956,12 +4249,6 @@ el('mini-prev').addEventListener('click', () => void api.playerAction('prev'));
 el('mini-play').addEventListener('click', () => void api.playerAction('play_pause'));
 el('mini-next').addEventListener('click', () => void api.playerAction('next'));
 miniRepeat.addEventListener('click', cycleRepeatAction);
-miniProgressHit.addEventListener('click', (e) => {
-  if (currentPlayback.duration <= 0) return;
-  const rect = miniProgressHit.getBoundingClientRect();
-  const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-  void api.seekTo(ratio * currentPlayback.duration);
-});
 
 window.setInterval(() => {
   if (sleepState.mode === 'timed') {

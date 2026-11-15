@@ -8,6 +8,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+
+mod audio_guard;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -80,6 +82,7 @@ pub struct ShellStatePayload {
     pub mode: ViewMode,
     pub always_on_top: bool,
     pub close_to_tray: bool,
+    pub pause_on_tray_close: bool,
     pub minimize_ads: bool,
     pub is_maximized: bool,
     pub playback: PlaybackState,
@@ -103,6 +106,8 @@ struct Relay<T: Serialize + Clone> {
 #[serde(rename_all = "camelCase")]
 struct PersistedSettings {
     close_to_tray: bool,
+    #[serde(default)]
+    pause_on_tray_close: bool,
     minimize_ads: bool,
 }
 
@@ -131,6 +136,7 @@ fn load_settings(app: &AppHandle, state: &AppState) {
     if let Ok(saved) = serde_json::from_str::<PersistedSettings>(&text) {
         let mut inner = state.inner.lock().unwrap();
         inner.close_to_tray = saved.close_to_tray;
+        inner.pause_on_tray_close = saved.pause_on_tray_close;
         inner.minimize_ads = saved.minimize_ads;
     }
 }
@@ -158,6 +164,7 @@ struct InnerState {
     always_on_top: bool,
     always_on_top_before_mini: bool,
     close_to_tray: bool,
+    pause_on_tray_close: bool,
     minimize_ads: bool,
     auto_return_from_auth: bool,
     /// Set once the ytm webview has loaded a non-YTM page during an auth flow, so playback
@@ -176,6 +183,7 @@ impl Default for AppState {
                 always_on_top: false,
                 always_on_top_before_mini: false,
                 close_to_tray: true,
+                pause_on_tray_close: false,
                 minimize_ads: true,
                 auto_return_from_auth: false,
                 auth_left_ytm: false,
@@ -221,6 +229,7 @@ fn get_shell_payload(app: &AppHandle, state: &AppState) -> ShellStatePayload {
         mode: inner.mode,
         always_on_top: inner.always_on_top,
         close_to_tray: inner.close_to_tray,
+        pause_on_tray_close: inner.pause_on_tray_close,
         minimize_ads: inner.minimize_ads,
         is_maximized,
         playback: inner.playback.clone(),
@@ -439,6 +448,17 @@ fn run_ytm_player_action(app: &AppHandle, action: &str) {
                 }
             })()"#
         }
+        "mute_toggle" => {
+            r#"(() => {
+                const v = document.querySelector('video');
+                const nextMuted = !(v && v.muted);
+                if (typeof window.__ytmSetVolume === 'function') {
+                    window.__ytmSetVolume(null, nextMuted);
+                } else if (v) {
+                    v.muted = nextMuted;
+                }
+            })()"#
+        }
         _ => return,
     };
     let _ = ytm.eval(script);
@@ -547,6 +567,9 @@ fn set_volume(
     if vol_arg == "null" && mute_arg == "null" {
         return Ok(());
     }
+    if muted != Some(true) && volume.unwrap_or(1.0) > 0.0 {
+        audio_guard::wake_guard();
+    }
     let js = format!(
         "(() => {{ if (typeof window.__ytmSetVolume === 'function') {{ window.__ytmSetVolume({vol_arg}, {mute_arg}); return; }} const v = document.querySelector('video'); if (v) {{ if ({vol_arg} !== null) {{ v.volume = {vol_arg}; if ({vol_arg} > 0 && {mute_arg} === null) v.muted = false; }} if ({mute_arg} !== null) v.muted = {mute_arg}; }} }})()"
     );
@@ -611,6 +634,7 @@ fn update_settings(
     webview: Webview,
     state: State<AppState>,
     close_to_tray: Option<bool>,
+    pause_on_tray_close: Option<bool>,
     minimize_ads: Option<bool>,
 ) -> Result<(), String> {
     ensure_chrome(&webview)?;
@@ -619,11 +643,15 @@ fn update_settings(
         if let Some(v) = close_to_tray {
             inner.close_to_tray = v;
         }
+        if let Some(v) = pause_on_tray_close {
+            inner.pause_on_tray_close = v;
+        }
         if let Some(v) = minimize_ads {
             inner.minimize_ads = v;
         }
         PersistedSettings {
             close_to_tray: inner.close_to_tray,
+            pause_on_tray_close: inner.pause_on_tray_close,
             minimize_ads: inner.minimize_ads,
         }
     };
@@ -638,6 +666,22 @@ fn update_settings(
     }
     emit_shell_state(&app, &state);
     Ok(())
+}
+
+fn handle_window_close_request(app: &AppHandle, state: &AppState, window: &Window) -> bool {
+    let (close_to_tray, pause_on_tray_close) = {
+        let inner = state.inner.lock().unwrap();
+        (inner.close_to_tray, inner.pause_on_tray_close)
+    };
+    if close_to_tray {
+        if pause_on_tray_close {
+            run_ytm_player_action(app, "pause");
+        }
+        let _ = window.hide();
+        true
+    } else {
+        false
+    }
 }
 
 #[tauri::command]
@@ -655,10 +699,7 @@ fn window_action(app: AppHandle, webview: Webview, state: State<AppState>, actio
             emit_shell_state(&app, &state);
         }
         "close" => {
-            let close_to_tray = state.inner.lock().unwrap().close_to_tray;
-            if close_to_tray {
-                let _ = window.hide();
-            } else {
+            if !handle_window_close_request(&app, &state, &window) {
                 app.exit(0);
             }
         }
@@ -683,13 +724,15 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let play_item = MenuItem::with_id(app, "play_pause", "Play / Pause", true, None::<&str>)?;
     let next_item = MenuItem::with_id(app, "next", "Next Track", true, None::<&str>)?;
     let prev_item = MenuItem::with_id(app, "prev", "Previous Track", true, None::<&str>)?;
+    let mute_item = MenuItem::with_id(app, "mute", "Mute / Unmute", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
         &[
-            &show_item, &mini_item, &sep1, &play_item, &next_item, &prev_item, &sep2, &quit_item,
+            &show_item, &mini_item, &sep1, &play_item, &next_item, &prev_item, &mute_item, &sep2,
+            &quit_item,
         ],
     )?;
 
@@ -706,6 +749,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "play_pause" => run_ytm_player_action(app, "play_pause"),
             "next" => run_ytm_player_action(app, "next"),
             "prev" => run_ytm_player_action(app, "prev"),
+            "mute" => run_ytm_player_action(app, "mute_toggle"),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -750,6 +794,7 @@ pub fn run() {
         ])
         .setup(|app| {
             load_settings(app.handle(), &app.state::<AppState>());
+            audio_guard::start_guard();
 
             let app_for_playback = app.handle().clone();
             app.listen("ytm-playback", move |event| {
@@ -762,6 +807,27 @@ pub fn run() {
                         } else {
                             url.clear();
                         }
+                    }
+
+                    audio_guard::notify_playback_state(
+                        sanitized.is_playing && !sanitized.is_muted && sanitized.volume > 0.0,
+                    );
+
+                    if let Some(tray) = app_for_playback.tray_by_id("main-tray") {
+                        let tip = if !sanitized.video_id.is_empty() && !sanitized.title.is_empty() {
+                            let status = if sanitized.is_playing { "Playing" } else { "Paused" };
+                            if sanitized.artist.is_empty() {
+                                format!("YouTube Music — {} ({})", sanitized.title, status)
+                            } else {
+                                format!(
+                                    "YouTube Music — {} • {} ({})",
+                                    sanitized.title, sanitized.artist, status
+                                )
+                            }
+                        } else {
+                            "YouTube Music".to_string()
+                        };
+                        let _ = tray.set_tooltip(Some(&tip));
                     }
 
                     let app_state = app_for_playback.state::<AppState>();
@@ -890,11 +956,9 @@ pub fn run() {
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     let state = app_handle.state::<AppState>();
-                    let close_to_tray = state.inner.lock().unwrap().close_to_tray;
-                    if close_to_tray {
-                        api.prevent_close();
-                        if let Some(w) = app_handle.get_window("main") {
-                            let _ = w.hide();
+                    if let Some(w) = app_handle.get_window("main") {
+                        if handle_window_close_request(&app_handle, &state, &w) {
+                            api.prevent_close();
                         }
                     }
                 }

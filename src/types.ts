@@ -35,6 +35,7 @@ export interface ShellState {
   mode: ViewMode;
   alwaysOnTop: boolean;
   closeToTray: boolean;
+  pauseOnTrayClose: boolean;
   minimizeAds: boolean;
   isMaximized: boolean;
   playback: PlaybackState;

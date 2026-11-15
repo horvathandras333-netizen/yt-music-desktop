@@ -13,30 +13,66 @@
   const VOL_STORAGE_KEY = 'ytm_desktop_volume';
   const MUTE_STORAGE_KEY = 'ytm_desktop_muted';
   let restoredVolumeOnBoot = false;
+  let userVolume = 1;
+  let userMuted = false;
+  try {
+    const savedVolRaw = localStorage.getItem(VOL_STORAGE_KEY);
+    if (savedVolRaw !== null) {
+      const v = Number(savedVolRaw);
+      if (Number.isFinite(v)) userVolume = Math.max(0, Math.min(1, v));
+    }
+    const savedMuteRaw = localStorage.getItem(MUTE_STORAGE_KEY);
+    if (savedMuteRaw !== null) {
+      userMuted = savedMuteRaw === '1';
+    }
+  } catch (_) {}
+
+  // Perceptual loudness curve (exponent 2.4): gives fine, whisper-quiet control
+  // across the lower third of the slider while keeping 100% at full 1.0 gain.
+  function volumeToLinearGain(v) {
+    const clamped = Math.max(0, Math.min(1, Number(v) || 0));
+    if (clamped <= 0) return 0;
+    if (clamped >= 1) return 1;
+    return Math.max(0.000001, Math.pow(clamped, 2.4));
+  }
+
+  function enforceVideoGain() {
+    const video = document.querySelector('video');
+    if (!video) return;
+    if (adActiveMuted) {
+      if (!video.muted) video.muted = true;
+      return;
+    }
+    const effectiveMuted = userMuted || userVolume <= 0;
+    const targetGain = effectiveMuted ? 0 : volumeToLinearGain(userVolume);
+    if (video.muted !== effectiveMuted) {
+      video.muted = effectiveMuted;
+    }
+    if (Math.abs(video.volume - targetGain) > 0.00005) {
+      video.volume = targetGain;
+    }
+  }
 
   function applyPlayerVolume(volume, muted) {
     const mp = document.querySelector('#movie_player');
-    const video = document.querySelector('video');
 
     if (typeof volume === 'number' && Number.isFinite(volume)) {
       const clamped = Math.max(0, Math.min(1, volume));
-      const pct = Math.round(clamped * 100);
+      userVolume = clamped;
       try {
         localStorage.setItem(VOL_STORAGE_KEY, String(clamped));
       } catch (_) {}
-      // Prefer YouTube player's API so loudness normalization preserves the
-      // user's volume across track changes instead of resetting <video>.volume.
-      if (mp && typeof mp.setVolume === 'function') {
-        mp.setVolume(pct);
-      } else if (video) {
-        video.volume = clamped;
-      }
       if (clamped > 0 && muted == null) {
         muted = false;
+      }
+      if (mp && typeof mp.setVolume === 'function') {
+        const pct = clamped <= 0 ? 0 : Math.max(1, Math.round(clamped * 100));
+        mp.setVolume(pct);
       }
     }
 
     if (typeof muted === 'boolean') {
+      userMuted = muted;
       try {
         localStorage.setItem(MUTE_STORAGE_KEY, muted ? '1' : '0');
       } catch (_) {}
@@ -44,13 +80,12 @@
         savedMuteBeforeAd = muted;
       }
       if (mp && typeof mp.mute === 'function' && typeof mp.unMute === 'function') {
-        if (muted) mp.mute();
+        if (muted || userVolume <= 0) mp.mute();
         else mp.unMute();
       }
-      if (video) {
-        video.muted = adActiveMuted ? true : muted;
-      }
     }
+
+    enforceVideoGain();
   }
 
   function restorePersistedVolume() {
@@ -59,15 +94,7 @@
     const video = document.querySelector('video');
     if (!mp || typeof mp.setVolume !== 'function' || !video) return;
     restoredVolumeOnBoot = true;
-    try {
-      const savedVolRaw = localStorage.getItem(VOL_STORAGE_KEY);
-      const savedMuteRaw = localStorage.getItem(MUTE_STORAGE_KEY);
-      const v = savedVolRaw !== null ? Number(savedVolRaw) : null;
-      const m = savedMuteRaw !== null ? savedMuteRaw === '1' : null;
-      if ((v !== null && Number.isFinite(v)) || m !== null) {
-        applyPlayerVolume(v !== null && Number.isFinite(v) ? v : null, m);
-      }
-    } catch (_) {}
+    applyPlayerVolume(userVolume, userMuted);
   }
 
   window.__ytmSetVolume = (volume, muted) => {
@@ -1050,6 +1077,51 @@
           }, delay);
         });
         data = { ok: true };
+      } else if (kind === 'remove_queue_item') {
+        const idx = Number(params.index);
+        const bar = document.querySelector('ytmusic-player-bar');
+        const q = bar?.queue;
+        const store = q?.store;
+        const items = q?.getItems?.() || [];
+        if (!Number.isInteger(idx) || idx < 0 || idx >= items.length || !store) {
+          throw new Error('Queue item cannot be removed');
+        }
+        const curIdx = typeof q.getCurrentItemIndex === 'function' ? q.getCurrentItemIndex() : -1;
+        if (idx === curIdx && typeof q.removeItem === 'function') {
+          q.removeItem(items[idx]);
+        } else {
+          if (q.serverQueuesEnabled && q.serverQueueApi?.removeItem) {
+            try {
+              q.serverQueueApi.removeItem(items[idx]);
+            } catch (_) {}
+          }
+          store.dispatch({ type: 'REMOVE_ITEM', payload: idx });
+        }
+        emitPlayback(true);
+        data = { ok: true, tracks: getLiveQueueTracks() || [] };
+      } else if (kind === 'move_queue_item') {
+        const fromIndex = Number(params.fromIndex);
+        const toIndex = Number(params.toIndex);
+        const bar = document.querySelector('ytmusic-player-bar');
+        const q = bar?.queue;
+        const store = q?.store;
+        const items = q?.getItems?.() || [];
+        if (
+          !Number.isInteger(fromIndex) ||
+          !Number.isInteger(toIndex) ||
+          fromIndex < 0 ||
+          toIndex < 0 ||
+          fromIndex >= items.length ||
+          toIndex >= items.length ||
+          !store
+        ) {
+          throw new Error('Queue item cannot be moved');
+        }
+        if (fromIndex !== toIndex) {
+          store.dispatch({ type: 'MOVE_ITEM', payload: { fromIndex, toIndex } });
+        }
+        emitPlayback(true);
+        data = { ok: true, tracks: getLiveQueueTracks() || [] };
       } else if (kind === 'add_to_playlist_options') {
         const videoId = String(params.videoId || '').trim();
         if (!videoId) throw new Error('Missing videoId');
@@ -1261,22 +1333,8 @@
     const isPlaying = video ? !video.paused && !video.ended && video.readyState > 1 : false;
     const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
     const duration = video && Number.isFinite(video.duration) ? video.duration : 0;
-    const mp = document.querySelector('#movie_player');
-    const mpVol = mp && typeof mp.getVolume === 'function' ? Number(mp.getVolume()) : NaN;
-    const volume = Number.isFinite(mpVol)
-      ? Math.max(0, Math.min(1, mpVol / 100))
-      : video && Number.isFinite(video.volume)
-        ? video.volume
-        : 1;
-    const mpMuted = mp && typeof mp.isMuted === 'function' ? mp.isMuted() : null;
-    const isMuted =
-      adActive && adActiveMuted
-        ? savedMuteBeforeAd
-        : typeof mpMuted === 'boolean'
-          ? mpMuted
-          : video
-            ? Boolean(video.muted)
-            : false;
+    const volume = Math.max(0, Math.min(1, userVolume));
+    const isMuted = adActive && adActiveMuted ? savedMuteBeforeAd : Boolean(userMuted || userVolume <= 0);
 
     const likeBtn = document.querySelector(
       'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-like button'
@@ -1376,7 +1434,7 @@
       state.isPlaying ? '1' : '0',
       roundedTime,
       Math.floor(state.duration),
-      Math.round(state.volume * 100),
+      Math.round(state.volume * 1000),
       state.isMuted ? '1' : '0',
       state.isLiked ? '1' : '0',
       state.repeat,
@@ -1544,6 +1602,7 @@
       });
       ['loadedmetadata', 'canplay'].forEach((ev) => {
         video.addEventListener(ev, () => {
+          enforceVideoGain();
           if (!userPaused && !video.ended && video.paused && Date.now() < pendingTrackStartUntil) {
             nudgeVideoPlay();
           }
@@ -1551,6 +1610,7 @@
         });
       });
       video.addEventListener('playing', () => {
+        enforceVideoGain();
         if (!isAdShowing()) {
           endedStallSince = 0;
           recoveryAttemptedEndedKey = '';
@@ -1558,7 +1618,10 @@
         emitPlayback(true);
       });
       ['play', 'pause', 'seeked', 'volumechange'].forEach((ev) => {
-        video.addEventListener(ev, () => emitPlayback(true));
+        video.addEventListener(ev, () => {
+          if (ev === 'volumechange' || ev === 'play') enforceVideoGain();
+          emitPlayback(true);
+        });
       });
     }
   }
@@ -1566,6 +1629,7 @@
   setInterval(() => {
     hookVideo();
     restorePersistedVolume();
+    enforceVideoGain();
     if (window.ytInitialPlayerResponse) {
       pruneAdsFromObj(window.ytInitialPlayerResponse);
     }

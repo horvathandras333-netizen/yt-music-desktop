@@ -40,15 +40,32 @@
           <div class="sidebar-top" data-tauri-drag-region>
             <div class="brand" data-tauri-drag-region>
               <div class="brand-glyph" data-tauri-drag-region>
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <circle cx="12" cy="12" r="10.5" fill="#ff2d46" />
-                  <circle cx="12" cy="12" r="6.6" fill="none" stroke="#ffffff" stroke-width="1.35" stroke-opacity="0.92" />
-                  <polygon points="10.2,8.8 10.2,15.2 15.6,12" fill="#ffffff" />
+                <svg viewBox="0 0 40 36" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="yt-pill-grad" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stop-color="#ff2a4b" />
+                      <stop offset="55%" stop-color="#ff0033" />
+                      <stop offset="100%" stop-color="#c80024" />
+                    </linearGradient>
+                    <linearGradient id="yt-disc-grad" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stop-color="#2b2b36" />
+                      <stop offset="100%" stop-color="#121218" />
+                    </linearGradient>
+                  </defs>
+                  <!-- Vinyl / soundwave halo peeking out on the right -->
+                  <circle cx="24.5" cy="18" r="14.2" fill="url(#yt-disc-grad)" stroke="rgba(255,255,255,0.16)" stroke-width="1.1" />
+                  <circle cx="24.5" cy="18" r="10.6" fill="none" stroke="rgba(255,45,70,0.45)" stroke-width="1.1" stroke-dasharray="4.5 2.5" />
+                  <circle cx="24.5" cy="18" r="7.2" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="0.9" />
+                  <!-- Classic YouTube rounded-rectangle play emblem, larger & front-and-center -->
+                  <rect x="1.5" y="5.5" width="29" height="25" rx="7.2" fill="url(#yt-pill-grad)" stroke="rgba(255,255,255,0.22)" stroke-width="0.9" />
+                  <!-- Inner subtle soundwave ring + crisp YouTube play triangle -->
+                  <circle cx="16" cy="18" r="8.6" fill="none" stroke="rgba(255,255,255,0.28)" stroke-width="1.15" />
+                  <polygon points="13.4,13.1 13.4,22.9 21.6,18" fill="#ffffff" />
                 </svg>
               </div>
               <div class="brand-copy" data-tauri-drag-region>
                 <span class="brand-title" data-tauri-drag-region>YouTube Music</span>
-                <span class="brand-sub" data-tauri-drag-region>Fluent Desktop</span>
+                <span class="brand-sub" data-tauri-drag-region>Desktop Studio</span>
               </div>
             </div>
           </div>
@@ -228,7 +245,11 @@
               <button class="pb-art-btn" id="pb-open-stage" title="Open Now Playing">
                 <img class="pb-art hidden" id="pb-art" alt="" />
                 <div class="pb-art-placeholder" id="pb-art-placeholder">
-                  <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#ff2d46" /><polygon points="10,8.5 10,15.5 16,12" fill="#fff" /></svg>
+                  <svg viewBox="0 0 28 24">
+                    <rect x="2" y="3" width="24" height="18" rx="5.2" fill="#ff0033" />
+                    <circle cx="14" cy="12" r="6.4" fill="none" stroke="rgba(255,255,255,0.32)" stroke-width="1.1" />
+                    <polygon points="11.8,8.3 11.8,15.7 18.2,12" fill="#fff" />
+                  </svg>
                 </div>
               </button>
               <div class="pb-meta">
@@ -264,6 +285,7 @@
               <div class="pb-progress-row">
                 <span class="pb-time" id="pb-cur">0:00</span>
                 <div class="pb-seek-wrap" id="pb-seek-wrap">
+                  <div class="pb-seek-tooltip hidden" id="pb-seek-tooltip">0:00</div>
                   <div class="pb-seek-track">
                     <div class="pb-seek-fill" id="pb-seek-fill"></div>
                   </div>
@@ -289,7 +311,8 @@
               <button class="icon-btn" id="pb-mute" title="Mute / Unmute">
                 <svg id="pb-vol-icon" viewBox="0 0 16 16"><path d="M2.5 6.5H5l3.5-3v9L5 9.5H2.5v-3Z" /><path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.8 3.8a6 6 0 0 1 0 8.4" /></svg>
               </button>
-              <input type="range" class="vol-slider" id="pb-vol-slider" min="0" max="100" value="100" title="Volume" />
+              <input type="range" class="vol-slider" id="pb-vol-slider" min="0" max="100" step="0.5" value="100" title="Volume (scroll wheel for fine adjustment)" />
+              <span class="pb-vol-label" id="pb-vol-label" title="Scroll wheel for fine adjustment">100%</span>
             </div>
           </footer>
         </div>
@@ -341,9 +364,17 @@
               <label class="setting-row clickable">
                 <div>
                   <div class="setting-title">Close button minimizes to tray</div>
-                  <div class="setting-desc">Keep music playing in the background notification area when closing the window.</div>
+                  <div class="setting-desc">Keep the app running in the background notification area when closing the window.</div>
                 </div>
                 <input type="checkbox" class="fluent-toggle" id="toggle-tray" checked />
+              </label>
+
+              <label class="setting-row clickable">
+                <div>
+                  <div class="setting-title">Pause music when hiding to tray</div>
+                  <div class="setting-desc">Automatically pause playback when clicking Close (×) hides the window to the system tray.</div>
+                </div>
+                <input type="checkbox" class="fluent-toggle" id="toggle-pause-tray" />
               </label>
 
               <label class="setting-row clickable">
@@ -409,7 +440,11 @@
             <div class="mini-art-wrap">
               <img id="mini-art" class="mini-art hidden" alt="" />
               <div class="mini-art-fallback" id="mini-art-fallback">
-                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#ff2d46" /><polygon points="10,8.5 10,15.5 16,12" fill="#fff" /></svg>
+                <svg viewBox="0 0 28 24">
+                  <rect x="2" y="3" width="24" height="18" rx="5.2" fill="#ff0033" />
+                  <circle cx="14" cy="12" r="6.4" fill="none" stroke="rgba(255,255,255,0.32)" stroke-width="1.1" />
+                  <polygon points="11.8,8.3 11.8,15.7 18.2,12" fill="#fff" />
+                </svg>
               </div>
             </div>
 
