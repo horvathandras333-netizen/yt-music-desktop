@@ -36,20 +36,103 @@
     return Math.max(0.000001, Math.pow(clamped, 2.4));
   }
 
+  function getTargetGain() {
+    if (adActiveMuted || userMuted || userVolume <= 0) return 0;
+    return volumeToLinearGain(userVolume);
+  }
+
+  function getEffectiveMuted() {
+    return Boolean(adActiveMuted || userMuted || userVolume <= 0);
+  }
+
+  // Intercept HTMLMediaElement.prototype.volume and .play at document-start so
+  // YouTube Music's player can never blast 100% (or linear) audio for a split
+  // second when starting a new song before volumechange/playing fires.
+  const nativeVolDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
+  const nativeMuteDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+  const nativePlay = HTMLMediaElement.prototype.play;
+
+  function setNativeVolume(mediaEl, val) {
+    if (!mediaEl) return;
+    if (nativeVolDesc && typeof nativeVolDesc.set === 'function') {
+      try {
+        nativeVolDesc.set.call(mediaEl, val);
+        return;
+      } catch (_) {}
+    }
+    try {
+      mediaEl.volume = val;
+    } catch (_) {}
+  }
+
+  function getNativeVolume(mediaEl) {
+    if (!mediaEl) return 0;
+    if (nativeVolDesc && typeof nativeVolDesc.get === 'function') {
+      try {
+        return nativeVolDesc.get.call(mediaEl);
+      } catch (_) {}
+    }
+    return mediaEl.volume;
+  }
+
+  function setNativeMuted(mediaEl, val) {
+    if (!mediaEl) return;
+    if (nativeMuteDesc && typeof nativeMuteDesc.set === 'function') {
+      try {
+        nativeMuteDesc.set.call(mediaEl, Boolean(val));
+        return;
+      } catch (_) {}
+    }
+    try {
+      mediaEl.muted = Boolean(val);
+    } catch (_) {}
+  }
+
+  function getNativeMuted(mediaEl) {
+    if (!mediaEl) return false;
+    if (nativeMuteDesc && typeof nativeMuteDesc.get === 'function') {
+      try {
+        return Boolean(nativeMuteDesc.get.call(mediaEl));
+      } catch (_) {}
+    }
+    return Boolean(mediaEl.muted);
+  }
+
+  if (nativeVolDesc && nativeVolDesc.configurable && typeof nativeVolDesc.set === 'function') {
+    try {
+      Object.defineProperty(HTMLMediaElement.prototype, 'volume', {
+        configurable: true,
+        enumerable: nativeVolDesc.enumerable,
+        get() {
+          return nativeVolDesc.get.call(this);
+        },
+        set(_requested) {
+          nativeVolDesc.set.call(this, getTargetGain());
+        },
+      });
+    } catch (_) {}
+  }
+
+  if (typeof nativePlay === 'function') {
+    try {
+      HTMLMediaElement.prototype.play = function () {
+        setNativeMuted(this, getEffectiveMuted());
+        setNativeVolume(this, getTargetGain());
+        return nativePlay.apply(this, arguments);
+      };
+    } catch (_) {}
+  }
+
   function enforceVideoGain() {
     const video = document.querySelector('video');
     if (!video) return;
-    if (adActiveMuted) {
-      if (!video.muted) video.muted = true;
-      return;
+    const effectiveMuted = getEffectiveMuted();
+    const targetGain = getTargetGain();
+    if (getNativeMuted(video) !== effectiveMuted) {
+      setNativeMuted(video, effectiveMuted);
     }
-    const effectiveMuted = userMuted || userVolume <= 0;
-    const targetGain = effectiveMuted ? 0 : volumeToLinearGain(userVolume);
-    if (video.muted !== effectiveMuted) {
-      video.muted = effectiveMuted;
-    }
-    if (Math.abs(video.volume - targetGain) > 0.00005) {
-      video.volume = targetGain;
+    if (Math.abs(getNativeVolume(video) - targetGain) > 0.00005) {
+      setNativeVolume(video, targetGain);
     }
   }
 

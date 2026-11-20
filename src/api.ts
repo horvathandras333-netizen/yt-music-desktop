@@ -5,6 +5,8 @@ import type {
   AddToPlaylistResult,
   BrowseResponse,
   CreatePlaylistResult,
+  LocalLibraryResponse,
+  LocalTrack,
   LyricsResponse,
   NextResponse,
   QueueTrack,
@@ -140,4 +142,17 @@ export const api = {
     ytmRpc<SearchSuggestionsResponse>('search_suggestions', { input }),
   removeSearchHistory: (feedbackToken: string) =>
     ytmRpc<{ ok: boolean }>('remove_search_history', { feedbackToken }),
+
+  scanLocalMusic: () => invoke<LocalLibraryResponse>('scan_local_music'),
+  pickLocalFolder: () => invoke<LocalLibraryResponse | null>('pick_local_folder'),
+  pickLocalFiles: () => invoke<LocalLibraryResponse | null>('pick_local_files'),
+  removeLocalFolder: (folder: string) =>
+    invoke<LocalLibraryResponse>('remove_local_folder', { folder }),
+  takePendingLocalFiles: () => invoke<LocalTrack[]>('take_pending_local_files'),
+  reportLocalPlayback: (payload: {
+    active: boolean;
+    isPlaying: boolean;
+    title: string;
+    artist: string;
+  }) => invoke('report_local_playback', payload),
 };

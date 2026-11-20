@@ -3,6 +3,8 @@ import { api, initRpcBridge, listenRelay } from './api';
 import type {
   AddToPlaylistOption,
   BrowseResponse,
+  LocalLibraryResponse,
+  LocalTrack,
   MediaItem,
   MediaShelf,
   NextResponse,
@@ -83,6 +85,7 @@ const asModalBanner = el<HTMLDivElement>('as-modal-banner');
 const asModalResults = el<HTMLDivElement>('as-modal-results');
 
 const toastStack = el<HTMLDivElement>('toast-stack');
+const localAudio = el<HTMLAudioElement>('local-audio');
 const pbRepeat = el<HTMLButtonElement>('pb-repeat');
 const pbCur = el<HTMLSpanElement>('pb-cur');
 const pbDur = el<HTMLSpanElement>('pb-dur');
@@ -190,6 +193,304 @@ const MAX_PLAY_STATS = 120;
 let cachedCloudHistory: SearchSuggestion[] | null = null;
 let cachedSidebarItems: MediaItem[] = [];
 let justDraggedUntil = 0;
+
+// --- Fast LRU Browse & View Cache + Hover Prefetch ---
+interface CachedViewEntry {
+  res: BrowseResponse;
+  fetchedAt: number;
+}
+const VIEW_CACHE_MAX = 48;
+const VIEW_CACHE_FRESH_MS = 60_000; // serve immediately with no background refresh
+const VIEW_CACHE_STALE_MS = 15 * 60_000; // serve immediately and refresh in background
+const viewCache = new Map<string, CachedViewEntry>();
+const inFlightViews = new Map<string, Promise<BrowseResponse>>();
+let prewarmStarted = false;
+
+function getCachedView(key: string): CachedViewEntry | null {
+  const entry = viewCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > VIEW_CACHE_STALE_MS) {
+    viewCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  viewCache.delete(key);
+  viewCache.set(key, entry);
+  return entry;
+}
+
+function setCachedView(key: string, res: BrowseResponse) {
+  viewCache.delete(key);
+  viewCache.set(key, { res, fetchedAt: Date.now() });
+  while (viewCache.size > VIEW_CACHE_MAX) {
+    const oldestKey = viewCache.keys().next().value;
+    if (oldestKey !== undefined) viewCache.delete(oldestKey);
+    else break;
+  }
+}
+
+function fetchViewDedup(key: string, fetcher: () => Promise<BrowseResponse>): Promise<BrowseResponse> {
+  const existing = inFlightViews.get(key);
+  if (existing) return existing;
+  const p = fetcher()
+    .then((res) => {
+      setCachedView(key, res);
+      return res;
+    })
+    .finally(() => {
+      inFlightViews.delete(key);
+    });
+  inFlightViews.set(key, p);
+  return p;
+}
+
+function prefetchBrowse(browseId: string, params = '') {
+  if (!browseId || !currentPlayback.isReady) return;
+  const key = `browse:${browseId}|${params}`;
+  const cached = getCachedView(key);
+  if (cached && Date.now() - cached.fetchedAt < VIEW_CACHE_FRESH_MS) return;
+  if (inFlightViews.has(key)) return;
+  void fetchViewDedup(key, () => api.fetchBrowse(browseId, params)).catch(() => {});
+}
+
+function prewarmTopSidebarPlaylists() {
+  if (prewarmStarted || !currentPlayback.isReady) return;
+  prewarmStarted = true;
+  const pinned = getPinnedPlaylists();
+  const candidates: Array<{ browseId: string; params: string }> = [
+    ...pinned.map((p) => ({ browseId: p.browseId, params: p.params || '' })),
+    { browseId: 'FEmusic_liked_videos', params: '' },
+    ...cachedSidebarItems.map((i) => ({ browseId: i.browseId, params: i.params || '' })),
+  ];
+  const seen = new Set<string>();
+  const top: Array<{ browseId: string; params: string }> = [];
+  for (const c of candidates) {
+    if (!c.browseId || seen.has(c.browseId)) continue;
+    seen.add(c.browseId);
+    top.push(c);
+    if (top.length >= 3) break;
+  }
+  top.forEach((entry, idx) => {
+    window.setTimeout(() => prefetchBrowse(entry.browseId, entry.params), 500 + idx * 750);
+  });
+}
+
+// --- Local Music Library & Playback Engine ---
+let activeSource: 'ytm' | 'local' = 'ytm';
+let localLibrary: LocalLibraryResponse | null = null;
+let localFilterText = '';
+let localQueue: LocalTrack[] = [];
+let localQueueIdx = -1;
+let localRepeat: 'off' | 'all' | 'one' = 'off';
+let lastLocalTrayKey = '';
+
+function localTrackUrl(id: string): string {
+  return `http://localaudio.localhost/track/${encodeURIComponent(id)}`;
+}
+
+function localArtUrl(id: string): string {
+  return `http://localaudio.localhost/art/${encodeURIComponent(id)}`;
+}
+
+function volumeToLinearGain(v: number): number {
+  const clamped = Math.max(0, Math.min(1, Number(v) || 0));
+  if (clamped <= 0) return 0;
+  if (clamped >= 1) return 1;
+  return Math.max(0.000001, Math.pow(clamped, 2.4));
+}
+
+function applyLocalAudioGain() {
+  const muted = currentPlayback.isMuted || currentPlayback.volume <= 0;
+  localAudio.muted = muted;
+  localAudio.volume = muted ? 0 : volumeToLinearGain(currentPlayback.volume);
+}
+
+function buildLocalNextResponse(): NextResponse {
+  return {
+    tracks: localQueue.map((t, i) => ({
+      title: t.title,
+      artist: t.artist,
+      duration: t.duration,
+      thumbnail: t.hasArt ? localArtUrl(t.id) : '',
+      videoId: `local:${t.id}`,
+      playlistId: '__LOCAL__',
+      selected: i === localQueueIdx,
+      queueIndex: i,
+    })),
+    lyricsBrowseId: '',
+  };
+}
+
+function reportLocalStateToHost(active: boolean) {
+  const tr = active && localQueueIdx >= 0 ? localQueue[localQueueIdx] : null;
+  const isPlaying = Boolean(active && tr && !localAudio.paused && !localAudio.ended);
+  const title = tr?.title || '';
+  const artist = tr?.artist || '';
+  const key = `${active ? '1' : '0'}|${isPlaying ? '1' : '0'}|${title}|${artist}`;
+  if (key === lastLocalTrayKey) return;
+  lastLocalTrayKey = key;
+  void api.reportLocalPlayback({ active, isPlaying, title, artist }).catch(() => {});
+}
+
+function syncLocalPlaybackToUi() {
+  if (activeSource !== 'local') return;
+  const tr = localQueueIdx >= 0 ? localQueue[localQueueIdx] : null;
+  if (!tr) return;
+  const videoId = `local:${tr.id}`;
+  const duration = Number.isFinite(localAudio.duration) && localAudio.duration > 0
+    ? localAudio.duration
+    : tr.durationSec;
+  const currentTime = Number.isFinite(localAudio.currentTime) ? localAudio.currentTime : 0;
+  const isPlaying = !localAudio.paused && !localAudio.ended;
+  const artwork = tr.hasArt ? localArtUrl(tr.id) : '';
+
+  cachedNext = buildLocalNextResponse();
+  cachedQueueKey = `${videoId}|__LOCAL__`;
+
+  renderPlayback({
+    ...currentPlayback,
+    title: tr.title,
+    artist: tr.artist,
+    artwork,
+    isPlaying,
+    currentTime,
+    duration,
+    isLiked: false,
+    repeat: localRepeat,
+    videoId,
+    playlistId: '__LOCAL__',
+    isReady: true,
+    artistBrowseId: '',
+    albumTitle: tr.album || 'Local Files',
+    albumBrowseId: '',
+  });
+  reportLocalStateToHost(true);
+}
+
+function stopLocalPlayback() {
+  if (activeSource !== 'local' && localAudio.paused) return;
+  activeSource = 'ytm';
+  try {
+    localAudio.pause();
+  } catch (_) {}
+  reportLocalStateToHost(false);
+}
+
+function playLocalTrackAt(queue: LocalTrack[], index: number) {
+  if (index < 0 || index >= queue.length) return;
+  localQueue = queue.slice();
+  localQueueIdx = index;
+  const tr = localQueue[localQueueIdx];
+  activeSource = 'local';
+  void api.playerAction('pause').catch(() => {});
+  applyLocalAudioGain();
+  localAudio.src = localTrackUrl(tr.id);
+  localAudio.currentTime = 0;
+  void localAudio.play().catch((err) => {
+    showToast(`Could not play "${tr.title}": ${String(err)}`, true);
+  });
+  syncLocalPlaybackToUi();
+  if (currentRoute().kind === 'stage') {
+    void renderCurrentRoute();
+  }
+}
+
+function localPlayPause() {
+  if (localQueueIdx < 0 || !localQueue[localQueueIdx]) return;
+  if (localAudio.paused) {
+    void api.playerAction('pause').catch(() => {});
+    applyLocalAudioGain();
+    void localAudio.play().catch(() => {});
+  } else {
+    localAudio.pause();
+  }
+  syncLocalPlaybackToUi();
+}
+
+function localNext() {
+  if (localQueue.length === 0) return;
+  if (localQueueIdx + 1 < localQueue.length) {
+    playLocalTrackAt(localQueue, localQueueIdx + 1);
+  } else if (localRepeat === 'all') {
+    playLocalTrackAt(localQueue, 0);
+  } else {
+    localAudio.pause();
+    localAudio.currentTime = 0;
+    syncLocalPlaybackToUi();
+  }
+}
+
+function localPrev() {
+  if (localQueue.length === 0) return;
+  if (localAudio.currentTime > 3) {
+    localAudio.currentTime = 0;
+    syncLocalPlaybackToUi();
+    return;
+  }
+  if (localQueueIdx > 0) {
+    playLocalTrackAt(localQueue, localQueueIdx - 1);
+  } else if (localRepeat === 'all') {
+    playLocalTrackAt(localQueue, localQueue.length - 1);
+  } else {
+    localAudio.currentTime = 0;
+    syncLocalPlaybackToUi();
+  }
+}
+
+function localSeekTo(seconds: number) {
+  if (!Number.isFinite(seconds)) return;
+  const dur = Number.isFinite(localAudio.duration) && localAudio.duration > 0 ? localAudio.duration : 0;
+  localAudio.currentTime = Math.max(0, dur > 0 ? Math.min(dur, seconds) : seconds);
+  syncLocalPlaybackToUi();
+}
+
+function localShuffleQueue() {
+  if (localQueue.length < 2) return;
+  const cur = localQueueIdx >= 0 ? localQueue[localQueueIdx] : null;
+  const rest = localQueue.filter((_, i) => i !== localQueueIdx);
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [rest[i], rest[j]] = [rest[j], rest[i]];
+  }
+  localQueue = cur ? [cur, ...rest] : rest;
+  localQueueIdx = cur ? 0 : -1;
+  syncLocalPlaybackToUi();
+  if (currentRoute().kind === 'stage' && stageTab === 'queue') {
+    void renderCurrentRoute();
+  }
+}
+
+localAudio.addEventListener('timeupdate', () => {
+  if (activeSource === 'local') syncLocalPlaybackToUi();
+});
+localAudio.addEventListener('loadedmetadata', () => {
+  if (activeSource === 'local') syncLocalPlaybackToUi();
+});
+localAudio.addEventListener('play', () => {
+  if (activeSource === 'local') syncLocalPlaybackToUi();
+});
+localAudio.addEventListener('pause', () => {
+  if (activeSource === 'local') syncLocalPlaybackToUi();
+});
+localAudio.addEventListener('ended', () => {
+  if (activeSource !== 'local') return;
+  if (sleepState.mode === 'after_track') {
+    finishSleepTimer();
+    return;
+  }
+  if (localRepeat === 'one') {
+    localAudio.currentTime = 0;
+    void localAudio.play().catch(() => {});
+    syncLocalPlaybackToUi();
+    return;
+  }
+  localNext();
+});
+localAudio.addEventListener('error', () => {
+  if (activeSource === 'local') {
+    showToast('Error playing local audio file', true);
+  }
+});
 
 interface PlayStatEntry {
   videoId: string;
@@ -430,9 +731,9 @@ function buildEq(className = ''): HTMLSpanElement {
   return eq;
 }
 
-/** Only allow HTTPS artwork URLs on <img> elements. */
+/** Only allow HTTPS or localaudio artwork URLs on <img> elements. */
 function safeImgUrl(url: string): string {
-  return url && url.startsWith('https://') ? url : '';
+  return url && (url.startsWith('https://') || url.startsWith('http://localaudio.localhost/')) ? url : '';
 }
 
 /** Ask Google's image CDN for a larger square so song art stays sharp in grid cards. */
@@ -613,6 +914,10 @@ function renderNowPlayingRail() {
       row.append(rmBtn);
     }
     const playUpcoming = () => {
+      if (activeSource === 'local' && tr.queueIndex !== undefined) {
+        playLocalTrackAt(localQueue, tr.queueIndex);
+        return;
+      }
       if (tr.queueIndex !== undefined) {
         const idx = tr.queueIndex;
         void api
@@ -697,6 +1002,7 @@ function goForward(): boolean {
 function openItem(item: MediaItem, fallbackPlaylistId = '') {
   if (Date.now() < justDraggedUntil) return;
   if (item.videoId && item.kind === 'song') {
+    stopLocalPlayback();
     void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId);
     return;
   }
@@ -710,6 +1016,7 @@ function openItem(item: MediaItem, fallbackPlaylistId = '') {
     return;
   }
   if (item.videoId || item.playlistId) {
+    stopLocalPlayback();
     void api.playMedia(item.videoId, item.playlistId);
   }
 }
@@ -1470,10 +1777,22 @@ function buildViewToggle(onChange: () => void): HTMLDivElement {
 
 async function renderHomeOrExplore(kind: 'home' | 'explore', seq: number) {
   const title = kind === 'home' ? 'Listen Now' : 'Explore';
-  renderSkeleton(title);
+  const cacheKey = `view:${kind}`;
+  const cached = getCachedView(cacheKey);
+  if (!cached) renderSkeleton(title);
   try {
-    const res = kind === 'home' ? await api.fetchHome() : await api.fetchExplore();
+    const fetcher = () => (kind === 'home' ? api.fetchHome() : api.fetchExplore());
+    const res = cached ? cached.res : await fetchViewDedup(cacheKey, fetcher);
     if (seq !== renderSeq) return;
+    if (cached && Date.now() - cached.fetchedAt > VIEW_CACHE_FRESH_MS) {
+      void fetchViewDedup(cacheKey, fetcher)
+        .then(() => {
+          if (seq === renderSeq && currentRoute().kind === kind) {
+            void renderCurrentRoute();
+          }
+        })
+        .catch(() => {});
+    }
     mainStage.replaceChildren();
 
     const hdr = makeEl('div', 'view-header');
@@ -1550,15 +1869,27 @@ async function renderHomeOrExplore(kind: 'home' | 'explore', seq: number) {
 }
 
 async function renderLibrary(seq: number) {
-  renderSkeleton('Your Library');
+  const cacheKey = `library:${libraryTab}`;
+  const cached = getCachedView(cacheKey);
+  if (!cached) renderSkeleton('Your Library');
   try {
-    let res: BrowseResponse;
-    if (libraryTab === 'playlists') res = await api.fetchLibraryPlaylists();
-    else if (libraryTab === 'liked') res = await api.fetchLikedSongs();
-    else if (libraryTab === 'albums') res = await api.fetchLibraryAlbums();
-    else res = await api.fetchLibraryArtists();
-
+    const fetcher = () => {
+      if (libraryTab === 'playlists') return api.fetchLibraryPlaylists();
+      if (libraryTab === 'liked') return api.fetchLikedSongs();
+      if (libraryTab === 'albums') return api.fetchLibraryAlbums();
+      return api.fetchLibraryArtists();
+    };
+    const res = cached ? cached.res : await fetchViewDedup(cacheKey, fetcher);
     if (seq !== renderSeq) return;
+    if (cached && Date.now() - cached.fetchedAt > VIEW_CACHE_FRESH_MS) {
+      void fetchViewDedup(cacheKey, fetcher)
+        .then(() => {
+          if (seq === renderSeq && currentRoute().kind === 'library') {
+            void renderCurrentRoute();
+          }
+        })
+        .catch(() => {});
+    }
     mainStage.replaceChildren();
 
     const hdr = makeEl('div', 'view-header');
@@ -1704,16 +2035,40 @@ function buildBrowseToolbar(routeKey: string, hasList: boolean): HTMLDivElement 
 
 async function renderBrowse(route: RouteEntry, seq: number) {
   const key = `${route.browseId || ''}|${route.params || ''}`;
-  // Switching list/grid re-renders from the last response instead of refetching.
+  const cacheKey = `browse:${key}`;
+  // Switching list/grid or clicking a cached playlist renders immediately with zero skeleton flash.
   const reuse = reuseBrowseOnce && lastBrowse?.key === key;
   reuseBrowseOnce = false;
+  const cached = reuse ? null : getCachedView(cacheKey);
   const scrollTop = mainStage.scrollTop;
-  if (!reuse) renderSkeleton(route.title || 'Collection');
+  if (!reuse && !cached) renderSkeleton(route.title || 'Collection');
   try {
+    const fetcher = () => api.fetchBrowse(route.browseId || '', route.params || '');
     const res =
-      reuse && lastBrowse ? lastBrowse.res : await api.fetchBrowse(route.browseId || '', route.params || '');
+      reuse && lastBrowse
+        ? lastBrowse.res
+        : cached
+          ? cached.res
+          : await fetchViewDedup(cacheKey, fetcher);
     if (seq !== renderSeq) return;
     lastBrowse = { key, res };
+    if (cached && Date.now() - cached.fetchedAt > VIEW_CACHE_FRESH_MS) {
+      void fetchViewDedup(cacheKey, fetcher)
+        .then((fresh) => {
+          const cur = currentRoute();
+          const curKey = `${cur.browseId || ''}|${cur.params || ''}`;
+          if (seq === renderSeq && cur.kind === 'browse' && curKey === key) {
+            const oldCount = res.shelves.reduce((n, s) => n + s.items.length, 0);
+            const newCount = fresh.shelves.reduce((n, s) => n + s.items.length, 0);
+            if (oldCount !== newCount || fresh.meta?.title !== res.meta?.title) {
+              lastBrowse = { key, res: fresh };
+              reuseBrowseOnce = true;
+              void renderCurrentRoute();
+            }
+          }
+        })
+        .catch(() => {});
+    }
     mainStage.replaceChildren();
 
     const firstSong = res.shelves.flatMap((s) => s.items).find((i) => i.videoId);
@@ -2151,6 +2506,27 @@ async function renderSearch(route: RouteEntry, seq: number) {
 }
 
 async function handleRemoveQueueItem(queueIndex: number, title: string) {
+  if (activeSource === 'local') {
+    if (queueIndex < 0 || queueIndex >= localQueue.length) return;
+    const removingCurrent = queueIndex === localQueueIdx;
+    localQueue.splice(queueIndex, 1);
+    if (localQueue.length === 0) {
+      localQueueIdx = -1;
+      stopLocalPlayback();
+    } else if (removingCurrent) {
+      const nextIdx = Math.min(queueIndex, localQueue.length - 1);
+      playLocalTrackAt(localQueue, nextIdx);
+    } else {
+      if (queueIndex < localQueueIdx) localQueueIdx--;
+      syncLocalPlaybackToUi();
+    }
+    if (currentRoute().kind === 'stage' && stageTab === 'queue') {
+      void renderCurrentRoute();
+    }
+    showToast(`Removed "${title || 'Track'}" from queue`);
+    return;
+  }
+
   await enqueuePlaylistEdit('__QUEUE__', async () => {
     try {
       const res = await api.removeQueueItem(queueIndex);
@@ -2172,6 +2548,29 @@ async function handleRemoveQueueItem(queueIndex: number, title: string) {
 }
 
 async function handleMoveQueueItem(fromListIdx: number, toListIdx: number) {
+  if (activeSource === 'local') {
+    if (
+      fromListIdx < 0 ||
+      toListIdx < 0 ||
+      fromListIdx >= localQueue.length ||
+      toListIdx >= localQueue.length ||
+      fromListIdx === toListIdx
+    ) {
+      return;
+    }
+    const curTrack = localQueueIdx >= 0 ? localQueue[localQueueIdx] : null;
+    const [moved] = localQueue.splice(fromListIdx, 1);
+    localQueue.splice(toListIdx, 0, moved);
+    if (curTrack) {
+      localQueueIdx = localQueue.indexOf(curTrack);
+    }
+    syncLocalPlaybackToUi();
+    if (currentRoute().kind === 'stage' && stageTab === 'queue') {
+      void renderCurrentRoute();
+    }
+    return;
+  }
+
   if (!cachedNext) return;
   const fromTrack = cachedNext.tracks[fromListIdx];
   const toTrack = cachedNext.tracks[toListIdx];
@@ -2326,6 +2725,10 @@ async function renderNowPlayingStage(seq: number) {
             qRemoveCfg,
             qIdx !== undefined
               ? () => {
+                  if (activeSource === 'local') {
+                    playLocalTrackAt(localQueue, qIdx);
+                    return;
+                  }
                   void api.selectQueueItem(qIdx).catch(() =>
                     void api.playMedia(tr.videoId, tr.playlistId || currentPlayback.playlistId)
                   );
@@ -2374,12 +2777,229 @@ async function renderNowPlayingStage(seq: number) {
   }
 }
 
+async function renderLocalFiles(seq: number) {
+  if (!localLibrary) {
+    renderSkeleton('Local Files', 'Scanning your music folders...');
+    try {
+      localLibrary = await api.scanLocalMusic();
+    } catch (err) {
+      if (seq !== renderSeq) return;
+      renderErrorState('Local Files', String(err), () => {
+        localLibrary = null;
+        void renderCurrentRoute();
+      });
+      return;
+    }
+  }
+  if (seq !== renderSeq) return;
+  const lib = localLibrary;
+  mainStage.classList.remove('browse-filtered');
+  mainStage.replaceChildren();
+
+  const hdr = makeEl('div', 'view-header');
+  const left = makeEl('div');
+  left.append(
+    makeEl('h1', 'view-title', 'Local Files'),
+    makeEl(
+      'p',
+      'view-sub',
+      lib.tracks.length > 0
+        ? `${lib.tracks.length} ${lib.tracks.length === 1 ? 'song' : 'songs'} on your PC`
+        : 'Play MP3, FLAC, WAV, M4A, OGG, or Opus files directly from your disk'
+    )
+  );
+  const actions = makeEl('div', 'hero-actions');
+
+  const addFolderBtn = makeEl('button', 'fluent-btn primary', '+ Add Folder');
+  addFolderBtn.id = 'btn-local-add-folder';
+  addFolderBtn.type = 'button';
+  addFolderBtn.addEventListener('click', async () => {
+    try {
+      const updated = await api.pickLocalFolder();
+      if (updated) {
+        localLibrary = updated;
+        showToast(`Scanned ${updated.tracks.length} local tracks`);
+        void renderCurrentRoute();
+      }
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
+
+  const openFilesBtn = makeEl('button', 'fluent-btn', 'Open Files...');
+  openFilesBtn.id = 'btn-local-open-files';
+  openFilesBtn.type = 'button';
+  openFilesBtn.addEventListener('click', async () => {
+    try {
+      const updated = await api.pickLocalFiles();
+      if (updated) {
+        localLibrary = updated;
+        if (updated.tracks.length > 0) {
+          playLocalTrackAt(updated.tracks, 0);
+        }
+        void renderCurrentRoute();
+      }
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
+
+  const rescanBtn = makeEl('button', 'fluent-btn', '↻ Rescan');
+  rescanBtn.id = 'btn-local-rescan';
+  rescanBtn.type = 'button';
+  rescanBtn.addEventListener('click', async () => {
+    try {
+      localLibrary = await api.scanLocalMusic();
+      showToast(`Found ${localLibrary.tracks.length} local tracks`);
+      void renderCurrentRoute();
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
+
+  actions.append(addFolderBtn, openFilesBtn, rescanBtn);
+  if (lib.tracks.length > 0) {
+    const playAllBtn = makeEl('button', 'fluent-btn', '▶ Play All');
+    playAllBtn.type = 'button';
+    playAllBtn.addEventListener('click', () => playLocalTrackAt(lib.tracks, 0));
+    actions.append(playAllBtn);
+  }
+  hdr.append(left, actions);
+  mainStage.append(hdr);
+
+  if (lib.folders.length > 0) {
+    const foldersBar = makeEl('div', 'local-folders-bar');
+    for (const folder of lib.folders) {
+      const chip = makeEl('div', 'local-folder-chip');
+      const label = makeEl('span', 'local-folder-chip-path', folder);
+      label.title = folder;
+      const rmBtn = makeEl('button', 'local-folder-chip-rm', '×');
+      rmBtn.type = 'button';
+      rmBtn.title = 'Remove folder';
+      rmBtn.addEventListener('click', async () => {
+        try {
+          localLibrary = await api.removeLocalFolder(folder);
+          void renderCurrentRoute();
+        } catch (err) {
+          showToast(String(err), true);
+        }
+      });
+      chip.append(label, rmBtn);
+      foldersBar.append(chip);
+    }
+    mainStage.append(foldersBar);
+  }
+
+  if (lib.tracks.length === 0) {
+    const empty = makeEl('div', 'empty-state');
+    empty.append(
+      makeEl('h2', undefined, 'No local music added yet'),
+      makeEl(
+        'p',
+        'view-sub',
+        'Click "+ Add Folder" to link a music folder from your disk, or "Open Files..." to play individual songs right away.'
+      )
+    );
+    mainStage.append(empty);
+    return;
+  }
+
+  const toolbar = makeEl('div', 'browse-toolbar');
+  const wrap = makeEl('div', 'browse-filter-wrap');
+  wrap.innerHTML =
+    '<svg class="browse-filter-icon" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><line x1="10.4" y1="10.4" x2="14" y2="14"/></svg>';
+  const input = makeEl('input', 'browse-filter-input');
+  input.type = 'search';
+  input.id = 'local-filter-input';
+  input.placeholder = 'Filter local songs, artists, albums...';
+  input.autocomplete = 'off';
+  input.value = localFilterText;
+  const countEl = makeEl('span', 'browse-filter-count');
+  const clearBtn = makeEl('button', `browse-filter-clear ${localFilterText ? '' : 'hidden'}`, '×');
+  clearBtn.type = 'button';
+  clearBtn.title = 'Clear filter';
+  wrap.append(input, countEl, clearBtn);
+  toolbar.append(wrap);
+  mainStage.append(toolbar);
+
+  const list = makeEl('div', 'track-list');
+  const renderLocalRows = () => {
+    const q = localFilterText.trim().toLowerCase();
+    const visible = q
+      ? lib.tracks.filter((t) =>
+          `${t.title} ${t.artist} ${t.album} ${t.format}`.toLowerCase().includes(q)
+        )
+      : lib.tracks;
+    countEl.textContent = q ? `${visible.length} / ${lib.tracks.length}` : `${lib.tracks.length}`;
+    clearBtn.classList.toggle('hidden', !localFilterText);
+
+    const frag = document.createDocumentFragment();
+    visible.forEach((tr, idx) => {
+      const row = makeEl('div', 'track-row');
+      row.setAttribute('role', 'button');
+      row.tabIndex = 0;
+      row.dataset.videoId = `local:${tr.id}`;
+      row.title = tr.path;
+
+      const idxEl = makeEl('span', 'track-idx');
+      idxEl.append(makeEl('span', 'idx-num', String(idx + 1)), buildEq());
+
+      let thumbEl: HTMLElement;
+      if (tr.hasArt) {
+        const img = makeEl('img', 'track-thumb');
+        img.src = localArtUrl(tr.id);
+        img.loading = 'lazy';
+        img.alt = '';
+        img.draggable = false;
+        thumbEl = img;
+      } else {
+        thumbEl = makeEl('span', 'local-thumb-fallback', '♪');
+      }
+
+      const info = makeEl('div', 'track-info');
+      const subText = [tr.artist, tr.album].filter(Boolean).join(' • ');
+      info.append(makeEl('div', 'track-title', tr.title), makeEl('div', 'track-sub', subText));
+
+      const badge = makeEl('span', 'local-format-badge', tr.format);
+      const dur = makeEl('span', 'track-dur', tr.duration || '');
+      row.append(idxEl, thumbEl, info, badge, dur);
+
+      const activate = () => playLocalTrackAt(visible, idx);
+      row.addEventListener('click', activate);
+      row.addEventListener('keydown', (e) => {
+        if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          activate();
+        }
+      });
+      frag.append(row);
+    });
+    list.replaceChildren(frag);
+    refreshPlayingMarks();
+  };
+
+  input.addEventListener('input', () => {
+    localFilterText = input.value;
+    renderLocalRows();
+  });
+  clearBtn.addEventListener('click', () => {
+    localFilterText = '';
+    input.value = '';
+    renderLocalRows();
+    input.focus();
+  });
+
+  renderLocalRows();
+  mainStage.append(list);
+}
+
 async function renderCurrentRoute() {
   const seq = ++renderSeq;
   const route = currentRoute();
   if (route.kind === 'home') await renderHomeOrExplore('home', seq);
   else if (route.kind === 'explore') await renderHomeOrExplore('explore', seq);
   else if (route.kind === 'library') await renderLibrary(seq);
+  else if (route.kind === 'local') await renderLocalFiles(seq);
   else if (route.kind === 'browse') await renderBrowse(route, seq);
   else if (route.kind === 'search') await renderSearch(route, seq);
   else if (route.kind === 'stage') await renderNowPlayingStage(seq);
@@ -2538,6 +3158,20 @@ function buildSidebarPlaylist(entry: PinnedPlaylist, pinned: boolean): HTMLDivEl
     });
 
   row.addEventListener('click', openEntry);
+  let hoverPrefetchTimer: number | null = null;
+  row.addEventListener('pointerenter', () => {
+    if (hoverPrefetchTimer !== null) window.clearTimeout(hoverPrefetchTimer);
+    hoverPrefetchTimer = window.setTimeout(() => {
+      hoverPrefetchTimer = null;
+      prefetchBrowse(entry.browseId, entry.params);
+    }, 90);
+  });
+  row.addEventListener('pointerleave', () => {
+    if (hoverPrefetchTimer !== null) {
+      window.clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = null;
+    }
+  });
   row.addEventListener('keydown', (e) => {
     if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
       e.preventDefault();
@@ -2635,6 +3269,7 @@ async function loadSidebarPlaylists() {
     const res = await api.fetchLibraryPlaylists();
     cachedSidebarItems = res.shelves.flatMap((s) => s.items).filter((i) => i.browseId);
     renderSidebarPlaylists();
+    prewarmTopSidebarPlaylists();
   } catch (_) {
     // Retry on next auth/refresh
   }
@@ -2667,10 +3302,25 @@ function cycleRepeatAction() {
   repeatLockUntil = Date.now() + 450;
   currentPlayback.repeat = next;
   applyRepeatUi(next);
+  if (activeSource === 'local') {
+    localRepeat = next;
+    return;
+  }
   void api.playerAction('repeat');
 }
 
 function triggerShuffleAction() {
+  if (activeSource === 'local') {
+    localShuffleQueue();
+    for (const btn of [pbShuffle, miniShuffle]) btn.classList.add('shuffle-flash');
+    if (shuffleFlashTimer !== null) window.clearTimeout(shuffleFlashTimer);
+    shuffleFlashTimer = window.setTimeout(() => {
+      shuffleFlashTimer = null;
+      for (const btn of [pbShuffle, miniShuffle]) btn.classList.remove('shuffle-flash');
+    }, 850);
+    showToast('Local queue shuffled');
+    return;
+  }
   void api.playerAction('shuffle');
   cachedQueueKey = '';
   lastNextAttemptKey = '';
@@ -2716,7 +3366,12 @@ function finishSleepTimer() {
   if (sleepState.mode === 'off') return;
   sleepState = { mode: 'off', endsAt: 0, trackVideoId: '' };
   renderSleepUi();
-  void api.playerAction('pause');
+  if (activeSource === 'local') {
+    localAudio.pause();
+    syncLocalPlaybackToUi();
+  } else {
+    void api.playerAction('pause');
+  }
   showToast('Sleep timer finished — playback paused');
 }
 
@@ -2912,7 +3567,7 @@ function renderPlayback(pb: PlaybackState) {
   }
   pbPlayIcon.innerHTML = playSvg(pb.isPlaying);
   pbLike.classList.toggle('active', pb.isLiked);
-  pbAddPlaylist.disabled = !pb.videoId;
+  pbAddPlaylist.disabled = !pb.videoId || pb.videoId.startsWith('local:');
   if (!repeatLocked) applyRepeatUi(pb.repeat);
   if (!volLocked) {
     syncVolumeUi(pb.volume, pb.isMuted);
@@ -2950,7 +3605,7 @@ function renderPlayback(pb: PlaybackState) {
   if (pb.videoId && pb.videoId !== prevVideo && currentRoute().kind === 'stage') {
     void renderCurrentRoute();
   }
-  if (pb.isReady && pb.videoId && !pb.title?.startsWith('Skipping ad')) {
+  if (pb.isReady && pb.videoId && !pb.videoId.startsWith('local:') && !pb.title?.startsWith('Skipping ad')) {
     void ensureLyricsAvailability(pb.videoId, pb.playlistId);
   }
   updatePlayerLyricsButton();
@@ -2988,10 +3643,21 @@ let activeAddSongsTarget: { playlistId: string; title: string } | null = null;
 let addSongsSearchSeq = 0;
 
 function invalidateBrowseCache(playlistId?: string) {
-  if (!playlistId || !lastBrowse) {
+  if (!playlistId) {
     lastBrowse = null;
+    viewCache.clear();
     return;
   }
+  for (const [k, entry] of viewCache.entries()) {
+    if (
+      (playlistId === 'LM' && (k.includes('FEmusic_liked_videos') || k === 'library:liked')) ||
+      k.includes(`VL${playlistId}`) ||
+      entry.res.meta?.playlistId === playlistId
+    ) {
+      viewCache.delete(k);
+    }
+  }
+  if (!lastBrowse) return;
   const route = currentRoute();
   const isViewingTarget =
     route.kind === 'browse' &&
@@ -3954,10 +4620,12 @@ function toggleMuteAction() {
   if (!nextMuted && currentPlayback.volume <= 0) {
     currentPlayback.volume = 0.05;
     syncVolumeUi(currentPlayback.volume, false);
+    applyLocalAudioGain();
     void api.setVolume(currentPlayback.volume, false);
     return;
   }
   syncVolumeUi(currentPlayback.volume, nextMuted);
+  applyLocalAudioGain();
   void api.setVolume(undefined, nextMuted);
 }
 
@@ -3967,6 +4635,7 @@ function applyVolumeFraction(nextVol: number) {
   currentPlayback.volume = clamped;
   currentPlayback.isMuted = clamped === 0;
   syncVolumeUi(clamped, clamped === 0);
+  applyLocalAudioGain();
   void api.setVolume(clamped, clamped === 0);
 }
 
@@ -3976,7 +4645,11 @@ function seekByDelta(deltaSec: number) {
     Math.max(0, currentPlayback.currentTime + deltaSec),
     Math.max(0, currentPlayback.duration - 0.5)
   );
-  void api.seekTo(target);
+  if (activeSource === 'local') {
+    localSeekTo(target);
+  } else {
+    void api.seekTo(target);
+  }
 }
 
 // Bottom Player Bar Events
@@ -4104,9 +4777,18 @@ document.querySelector('.pb-left')?.addEventListener('contextmenu', (e) => {
   );
 });
 pbShuffle.addEventListener('click', triggerShuffleAction);
-el('pb-prev').addEventListener('click', () => void api.playerAction('prev'));
-el('pb-play').addEventListener('click', () => void api.playerAction('play_pause'));
-el('pb-next').addEventListener('click', () => void api.playerAction('next'));
+el('pb-prev').addEventListener('click', () => {
+  if (activeSource === 'local') localPrev();
+  else void api.playerAction('prev');
+});
+el('pb-play').addEventListener('click', () => {
+  if (activeSource === 'local') localPlayPause();
+  else void api.playerAction('play_pause');
+});
+el('pb-next').addEventListener('click', () => {
+  if (activeSource === 'local') localNext();
+  else void api.playerAction('next');
+});
 pbRepeat.addEventListener('click', cycleRepeatAction);
 
 function attachSeekScrubber(
@@ -4170,7 +4852,11 @@ function attachSeekScrubber(
         const targetSec = lastRatio * currentPlayback.duration;
         seekLockUntil = Date.now() + 700;
         currentPlayback.currentTime = targetSec;
-        void api.seekTo(targetSec);
+        if (activeSource === 'local') {
+          localSeekTo(targetSec);
+        } else {
+          void api.seekTo(targetSec);
+        }
       }
     };
     const onUp = (ue: PointerEvent) => {
@@ -4245,9 +4931,18 @@ el('mini-expand').addEventListener('click', () => void api.toggleMiniPlayer());
 el('mini-close').addEventListener('click', () => void api.windowAction('close'));
 el('mini-like').addEventListener('click', () => void api.playerAction('like'));
 miniShuffle.addEventListener('click', triggerShuffleAction);
-el('mini-prev').addEventListener('click', () => void api.playerAction('prev'));
-el('mini-play').addEventListener('click', () => void api.playerAction('play_pause'));
-el('mini-next').addEventListener('click', () => void api.playerAction('next'));
+el('mini-prev').addEventListener('click', () => {
+  if (activeSource === 'local') localPrev();
+  else void api.playerAction('prev');
+});
+el('mini-play').addEventListener('click', () => {
+  if (activeSource === 'local') localPlayPause();
+  else void api.playerAction('play_pause');
+});
+el('mini-next').addEventListener('click', () => {
+  if (activeSource === 'local') localNext();
+  else void api.playerAction('next');
+});
 miniRepeat.addEventListener('click', cycleRepeatAction);
 
 window.setInterval(() => {
@@ -4340,7 +5035,8 @@ window.addEventListener('keydown', (e) => {
   } else if (!typing && !e.ctrlKey && !e.altKey && !e.metaKey) {
     if (e.code === 'Space') {
       e.preventDefault();
-      void api.playerAction('play_pause');
+      if (activeSource === 'local') localPlayPause();
+      else void api.playerAction('play_pause');
     } else if (e.code === 'ArrowLeft') {
       e.preventDefault();
       seekByDelta(-10);
@@ -4360,10 +5056,50 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+function openExternalLocalTracks(tracks: LocalTrack[]) {
+  if (!tracks || tracks.length === 0) return;
+  if (localLibrary) {
+    const existingIds = new Set(localLibrary.tracks.map((t) => t.id));
+    const added = tracks.filter((t) => !existingIds.has(t.id));
+    if (added.length > 0) {
+      localLibrary = {
+        ...localLibrary,
+        tracks: [...added, ...localLibrary.tracks],
+      };
+    }
+  }
+  playLocalTrackAt(tracks, 0);
+  if (currentRoute().kind === 'local') {
+    void renderCurrentRoute();
+  }
+}
+
 async function init() {
   await initRpcBridge();
   await listenRelay<ShellState>('shell-state', renderShellState);
-  await listenRelay<PlaybackState>('playback-updated', renderPlayback);
+  await listenRelay<PlaybackState>('playback-updated', (pb) => {
+    if (activeSource === 'local') {
+      if (pb.isPlaying) {
+        stopLocalPlayback();
+        renderPlayback(pb);
+      }
+      return;
+    }
+    renderPlayback(pb);
+  });
+  await listenRelay<string>('local-control', (action) => {
+    if (activeSource !== 'local') return;
+    if (action === 'play_pause') localPlayPause();
+    else if (action === 'pause') {
+      localAudio.pause();
+      syncLocalPlaybackToUi();
+    } else if (action === 'next') localNext();
+    else if (action === 'prev') localPrev();
+    else if (action === 'mute_toggle') toggleMuteAction();
+  });
+  await listenRelay<LocalTrack[]>('open-local-files', (tracks) => {
+    openExternalLocalTracks(tracks);
+  });
 
   renderSidebarPlaylists();
   updateNavUI();
@@ -4372,6 +5108,12 @@ async function init() {
   // renderPlayback sees the not-ready -> ready transition here and loads Home and
   // the sidebar playlists if ytm is already up.
   renderShellState(await api.getShellState());
+
+  // If the app was launched by double-clicking an audio file (MP3/WAV/FLAC/etc.), start playing it right away.
+  const pendingLocal = await api.takePendingLocalFiles().catch(() => []);
+  if (pendingLocal.length > 0) {
+    openExternalLocalTracks(pendingLocal);
+  }
 }
 
 init().catch((err) => console.error('App init failed:', err));

@@ -87,6 +87,10 @@
               <svg viewBox="0 0 16 16"><path d="M3 3.5v9M6.5 3.5v9M10 3.8l3.2 8.4" /></svg>
               <span>Library</span>
             </button>
+            <button class="nav-item" data-route="local">
+              <svg viewBox="0 0 16 16"><path d="M2.2 4.2a1 1 0 0 1 1-1h3.2l1.3 1.4h5.1a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V4.2Z" /><path d="M6.8 10.6V7.2l3.2-.7v3.4" /><circle cx="6" cy="10.8" r="0.9" fill="currentColor" stroke="none" /><circle cx="9.2" cy="10.1" r="0.9" fill="currentColor" stroke="none" /></svg>
+              <span>Local Files</span>
+            </button>
             <button class="nav-item" data-route="stage">
               <svg viewBox="0 0 16 16"><rect x="2.2" y="3" width="11.6" height="10" rx="2" /><circle cx="6.2" cy="8" r="1.8" /><path d="M9.5 6.5h2.5M9.5 9.5h2.5" /></svg>
               <span>Now Playing</span>
@@ -536,6 +540,7 @@
 
       <!-- Toast Stack -->
       <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+      <audio id="local-audio" preload="metadata"></audio>
     </div>
 
     <script type="module" src="/src/main.ts"></script>

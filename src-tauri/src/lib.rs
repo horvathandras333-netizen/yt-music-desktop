@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 mod audio_guard;
+mod local_music;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -109,6 +110,8 @@ struct PersistedSettings {
     #[serde(default)]
     pause_on_tray_close: bool,
     minimize_ads: bool,
+    #[serde(default)]
+    local_folders: Vec<String>,
 }
 
 fn make_relay_token() -> String {
@@ -138,6 +141,7 @@ fn load_settings(app: &AppHandle, state: &AppState) {
         inner.close_to_tray = saved.close_to_tray;
         inner.pause_on_tray_close = saved.pause_on_tray_close;
         inner.minimize_ads = saved.minimize_ads;
+        inner.local_folders = saved.local_folders;
     }
 }
 
@@ -172,6 +176,11 @@ struct InnerState {
     auth_left_ytm: bool,
     saved_normal_size: (f64, f64),
     playback: PlaybackState,
+    local_folders: Vec<String>,
+    loose_local_files: Vec<String>,
+    local_index: local_music::LocalMusicIndex,
+    local_active: bool,
+    pending_open_tracks: Vec<local_music::LocalTrack>,
 }
 
 impl Default for AppState {
@@ -189,6 +198,11 @@ impl Default for AppState {
                 auth_left_ytm: false,
                 saved_normal_size: (1280.0, 840.0),
                 playback: PlaybackState::default(),
+                local_folders: Vec::new(),
+                loose_local_files: Vec::new(),
+                local_index: local_music::LocalMusicIndex::default(),
+                local_active: false,
+                pending_open_tracks: Vec::new(),
             }),
             relay_token: make_relay_token(),
         }
@@ -653,6 +667,7 @@ fn update_settings(
             close_to_tray: inner.close_to_tray,
             pause_on_tray_close: inner.pause_on_tray_close,
             minimize_ads: inner.minimize_ads,
+            local_folders: inner.local_folders.clone(),
         }
     };
     save_settings(&app, &saved);
@@ -668,14 +683,275 @@ fn update_settings(
     Ok(())
 }
 
-fn handle_window_close_request(app: &AppHandle, state: &AppState, window: &Window) -> bool {
-    let (close_to_tray, pause_on_tray_close) = {
+#[tauri::command]
+async fn scan_local_music(
+    webview: Webview,
+    state: State<'_, AppState>,
+) -> Result<local_music::LocalLibraryResponse, String> {
+    ensure_chrome(&webview)?;
+    let (folders, loose) = {
         let inner = state.inner.lock().unwrap();
-        (inner.close_to_tray, inner.pause_on_tray_close)
+        (inner.local_folders.clone(), inner.loose_local_files.clone())
+    };
+    let folders_for_scan = folders.clone();
+    let (tracks, index_map) = tauri::async_runtime::spawn_blocking(move || {
+        local_music::scan_sources(&folders_for_scan, &loose)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.local_index.tracks_by_id = index_map;
+    }
+
+    Ok(local_music::LocalLibraryResponse { folders, tracks })
+}
+
+#[tauri::command]
+async fn pick_local_folder(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+) -> Result<Option<local_music::LocalLibraryResponse>, String> {
+    ensure_chrome(&webview)?;
+    let picked = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Choose a music folder")
+            .pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(folder_path) = picked else {
+        return Ok(None);
+    };
+    let folder_str = folder_path.to_string_lossy().to_string();
+
+    let (folders, loose, saved) = {
+        let mut inner = state.inner.lock().unwrap();
+        if !inner
+            .local_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&folder_str))
+        {
+            inner.local_folders.push(folder_str);
+        }
+        let saved = PersistedSettings {
+            close_to_tray: inner.close_to_tray,
+            pause_on_tray_close: inner.pause_on_tray_close,
+            minimize_ads: inner.minimize_ads,
+            local_folders: inner.local_folders.clone(),
+        };
+        (
+            inner.local_folders.clone(),
+            inner.loose_local_files.clone(),
+            saved,
+        )
+    };
+    save_settings(&app, &saved);
+
+    let folders_for_scan = folders.clone();
+    let (tracks, index_map) = tauri::async_runtime::spawn_blocking(move || {
+        local_music::scan_sources(&folders_for_scan, &loose)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.local_index.tracks_by_id = index_map;
+    }
+
+    Ok(Some(local_music::LocalLibraryResponse { folders, tracks }))
+}
+
+#[tauri::command]
+async fn pick_local_files(
+    webview: Webview,
+    state: State<'_, AppState>,
+) -> Result<Option<local_music::LocalLibraryResponse>, String> {
+    ensure_chrome(&webview)?;
+    let picked = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Open local audio files")
+            .add_filter(
+                "Audio files",
+                &["mp3", "flac", "wav", "m4a", "ogg", "opus", "aac", "webm"],
+            )
+            .pick_files()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(files) = picked else {
+        return Ok(None);
+    };
+    if files.is_empty() {
+        return Ok(None);
+    }
+
+    let (folders, loose) = {
+        let mut inner = state.inner.lock().unwrap();
+        for f in files {
+            let s = f.to_string_lossy().to_string();
+            if !inner
+                .loose_local_files
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&s))
+            {
+                inner.loose_local_files.push(s);
+            }
+        }
+        (inner.local_folders.clone(), inner.loose_local_files.clone())
+    };
+
+    let folders_for_scan = folders.clone();
+    let (tracks, index_map) = tauri::async_runtime::spawn_blocking(move || {
+        local_music::scan_sources(&folders_for_scan, &loose)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.local_index.tracks_by_id = index_map;
+    }
+
+    Ok(Some(local_music::LocalLibraryResponse { folders, tracks }))
+}
+
+#[tauri::command]
+async fn remove_local_folder(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    folder: String,
+) -> Result<local_music::LocalLibraryResponse, String> {
+    ensure_chrome(&webview)?;
+    let (folders, loose, saved) = {
+        let mut inner = state.inner.lock().unwrap();
+        inner
+            .local_folders
+            .retain(|f| !f.eq_ignore_ascii_case(&folder));
+        let saved = PersistedSettings {
+            close_to_tray: inner.close_to_tray,
+            pause_on_tray_close: inner.pause_on_tray_close,
+            minimize_ads: inner.minimize_ads,
+            local_folders: inner.local_folders.clone(),
+        };
+        (
+            inner.local_folders.clone(),
+            inner.loose_local_files.clone(),
+            saved,
+        )
+    };
+    save_settings(&app, &saved);
+
+    let folders_for_scan = folders.clone();
+    let (tracks, index_map) = tauri::async_runtime::spawn_blocking(move || {
+        local_music::scan_sources(&folders_for_scan, &loose)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.local_index.tracks_by_id = index_map;
+    }
+
+    Ok(local_music::LocalLibraryResponse { folders, tracks })
+}
+
+fn ingest_cli_audio_args(state: &AppState, args: &[String]) -> Vec<local_music::LocalTrack> {
+    let mut tracks = Vec::new();
+    let mut inner = state.inner.lock().unwrap();
+    for arg in args {
+        let trimmed = arg.trim().trim_matches('"');
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if let Some((id, canonical, track)) = local_music::read_local_track(&path) {
+            let path_str = track.path.clone();
+            if !inner
+                .loose_local_files
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&path_str))
+            {
+                inner.loose_local_files.push(path_str);
+            }
+            inner.local_index.tracks_by_id.insert(id, canonical);
+            tracks.push(track);
+        }
+    }
+    tracks
+}
+
+#[tauri::command]
+fn take_pending_local_files(
+    webview: Webview,
+    state: State<AppState>,
+) -> Result<Vec<local_music::LocalTrack>, String> {
+    ensure_chrome(&webview)?;
+    let mut inner = state.inner.lock().unwrap();
+    Ok(std::mem::take(&mut inner.pending_open_tracks))
+}
+
+#[tauri::command]
+fn report_local_playback(
+    app: AppHandle,
+    webview: Webview,
+    state: State<AppState>,
+    active: bool,
+    is_playing: bool,
+    title: String,
+    artist: String,
+) -> Result<(), String> {
+    ensure_chrome(&webview)?;
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.local_active = active;
+    }
+    if active {
+        audio_guard::notify_playback_state(is_playing);
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            let tip = if !title.is_empty() {
+                let status = if is_playing { "Playing" } else { "Paused" };
+                if artist.is_empty() {
+                    format!("YouTube Music — {} ({})", title, status)
+                } else {
+                    format!("YouTube Music — {} • {} ({})", title, artist, status)
+                }
+            } else {
+                "YouTube Music".to_string()
+            };
+            let _ = tray.set_tooltip(Some(&tip));
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_tray_playback_action(app: &AppHandle, action: &str) {
+    let local_active = app.state::<AppState>().inner.lock().unwrap().local_active;
+    if local_active {
+        emit_to_chrome(app, "local-control", action.to_string());
+    } else {
+        run_ytm_player_action(app, action);
+    }
+}
+
+fn handle_window_close_request(app: &AppHandle, state: &AppState, window: &Window) -> bool {
+    let (close_to_tray, pause_on_tray_close, local_active) = {
+        let inner = state.inner.lock().unwrap();
+        (inner.close_to_tray, inner.pause_on_tray_close, inner.local_active)
     };
     if close_to_tray {
         if pause_on_tray_close {
             run_ytm_player_action(app, "pause");
+            if local_active {
+                emit_to_chrome(app, "local-control", "pause".to_string());
+            }
         }
         let _ = window.hide();
         true
@@ -746,10 +1022,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_and_focus_main(app);
                 let _ = toggle_mini(app, &app.state::<AppState>());
             }
-            "play_pause" => run_ytm_player_action(app, "play_pause"),
-            "next" => run_ytm_player_action(app, "next"),
-            "prev" => run_ytm_player_action(app, "prev"),
-            "mute" => run_ytm_player_action(app, "mute_toggle"),
+            "play_pause" => dispatch_tray_playback_action(app, "play_pause"),
+            "next" => dispatch_tray_playback_action(app, "next"),
+            "prev" => dispatch_tray_playback_action(app, "prev"),
+            "mute" => dispatch_tray_playback_action(app, "mute_toggle"),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -775,8 +1051,30 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            show_and_focus_main(app);
+            if args.len() > 1 {
+                let state = app.state::<AppState>();
+                let tracks = ingest_cli_audio_args(&state, &args[1..]);
+                if !tracks.is_empty() {
+                    emit_to_chrome(app, "open-local-files", tracks);
+                }
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .register_uri_scheme_protocol("localaudio", |ctx, request| {
+            let index = ctx
+                .app_handle()
+                .state::<AppState>()
+                .inner
+                .lock()
+                .unwrap()
+                .local_index
+                .tracks_by_id
+                .clone();
+            local_music::handle_protocol_request(&request, &index)
+        })
         .invoke_handler(tauri::generate_handler![
             get_relay_token,
             get_shell_state,
@@ -791,9 +1089,23 @@ pub fn run() {
             toggle_always_on_top,
             update_settings,
             window_action,
+            scan_local_music,
+            pick_local_folder,
+            pick_local_files,
+            remove_local_folder,
+            take_pending_local_files,
+            report_local_playback,
         ])
         .setup(|app| {
             load_settings(app.handle(), &app.state::<AppState>());
+            let cli_args: Vec<String> = std::env::args().skip(1).collect();
+            if !cli_args.is_empty() {
+                let state = app.state::<AppState>();
+                let tracks = ingest_cli_audio_args(&state, &cli_args);
+                if !tracks.is_empty() {
+                    state.inner.lock().unwrap().pending_open_tracks = tracks;
+                }
+            }
             audio_guard::start_guard();
 
             let app_for_playback = app.handle().clone();
@@ -809,25 +1121,34 @@ pub fn run() {
                         }
                     }
 
-                    audio_guard::notify_playback_state(
-                        sanitized.is_playing && !sanitized.is_muted && sanitized.volume > 0.0,
-                    );
+                    let local_active = app_for_playback
+                        .state::<AppState>()
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .local_active;
 
-                    if let Some(tray) = app_for_playback.tray_by_id("main-tray") {
-                        let tip = if !sanitized.video_id.is_empty() && !sanitized.title.is_empty() {
-                            let status = if sanitized.is_playing { "Playing" } else { "Paused" };
-                            if sanitized.artist.is_empty() {
-                                format!("YouTube Music — {} ({})", sanitized.title, status)
+                    if !local_active || sanitized.is_playing {
+                        audio_guard::notify_playback_state(
+                            sanitized.is_playing && !sanitized.is_muted && sanitized.volume > 0.0,
+                        );
+
+                        if let Some(tray) = app_for_playback.tray_by_id("main-tray") {
+                            let tip = if !sanitized.video_id.is_empty() && !sanitized.title.is_empty() {
+                                let status = if sanitized.is_playing { "Playing" } else { "Paused" };
+                                if sanitized.artist.is_empty() {
+                                    format!("YouTube Music — {} ({})", sanitized.title, status)
+                                } else {
+                                    format!(
+                                        "YouTube Music — {} • {} ({})",
+                                        sanitized.title, sanitized.artist, status
+                                    )
+                                }
                             } else {
-                                format!(
-                                    "YouTube Music — {} • {} ({})",
-                                    sanitized.title, sanitized.artist, status
-                                )
-                            }
-                        } else {
-                            "YouTube Music".to_string()
-                        };
-                        let _ = tray.set_tooltip(Some(&tip));
+                                "YouTube Music".to_string()
+                            };
+                            let _ = tray.set_tooltip(Some(&tip));
+                        }
                     }
 
                     let app_state = app_for_playback.state::<AppState>();

@@ -1,6 +1,6 @@
 export type ViewMode = 'normal' | 'auth_web' | 'mini_player' | 'settings';
 
-export type RouteKind = 'home' | 'explore' | 'library' | 'search' | 'browse' | 'stage';
+export type RouteKind = 'home' | 'explore' | 'library' | 'local' | 'search' | 'browse' | 'stage';
 
 export interface RouteEntry {
   kind: RouteKind;
@@ -139,4 +139,21 @@ export interface NextResponse {
 export interface LyricsResponse {
   lyrics: string;
   source: string;
+}
+
+export interface LocalTrack {
+  id: string;
+  path: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationSec: number;
+  duration: string;
+  hasArt: boolean;
+  format: string;
+}
+
+export interface LocalLibraryResponse {
+  folders: string[];
+  tracks: LocalTrack[];
 }
