@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 mod audio_guard;
+mod deck;
 mod local_music;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -54,6 +55,11 @@ pub struct PlaybackState {
     #[serde(default)]
     pub is_muted: bool,
     pub is_liked: bool,
+    #[serde(default)]
+    pub is_disliked: bool,
+    /// None when the page does not show a shuffle state.
+    #[serde(default)]
+    pub is_shuffled: Option<bool>,
     #[serde(default)]
     pub repeat: String,
     #[serde(default)]
@@ -180,6 +186,9 @@ struct InnerState {
     loose_local_files: Vec<String>,
     local_index: local_music::LocalMusicIndex,
     local_active: bool,
+    local_title: String,
+    local_artist: String,
+    local_playing: bool,
     pending_open_tracks: Vec<local_music::LocalTrack>,
 }
 
@@ -202,6 +211,9 @@ impl Default for AppState {
                 loose_local_files: Vec::new(),
                 local_index: local_music::LocalMusicIndex::default(),
                 local_active: false,
+                local_title: String::new(),
+                local_artist: String::new(),
+                local_playing: false,
                 pending_open_tracks: Vec::new(),
             }),
             relay_token: make_relay_token(),
@@ -253,6 +265,7 @@ fn get_shell_payload(app: &AppHandle, state: &AppState) -> ShellStatePayload {
 fn emit_shell_state(app: &AppHandle, state: &AppState) {
     let payload = get_shell_payload(app, state);
     emit_to_chrome(app, "shell-state", payload);
+    deck::write_state(app);
 }
 
 fn sync_webview_bounds(window: &Window, mode: ViewMode) {
@@ -447,6 +460,12 @@ fn run_ytm_player_action(app: &AppHandle, action: &str) {
                 if (btn) btn.click();
             })()"#
         }
+        "dislike" => {
+            r#"(() => {
+                const btn = document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer #button-shape-dislike button');
+                if (btn) btn.click();
+            })()"#
+        }
         "shuffle" => {
             r#"(() => {
                 const btn = document.querySelector('ytmusic-player-bar .shuffle');
@@ -570,6 +589,10 @@ fn set_volume(
     muted: Option<bool>,
 ) -> Result<(), String> {
     ensure_chrome(&webview)?;
+    apply_volume(&app, volume, muted)
+}
+
+fn apply_volume(app: &AppHandle, volume: Option<f64>, muted: Option<bool>) -> Result<(), String> {
     let ytm = app.get_webview("ytm").ok_or("ytm webview missing")?;
     let vol_arg = volume
         .filter(|v| v.is_finite())
@@ -912,7 +935,11 @@ fn report_local_playback(
     {
         let mut inner = state.inner.lock().unwrap();
         inner.local_active = active;
+        inner.local_title = title.chars().take(160).collect();
+        inner.local_artist = artist.chars().take(160).collect();
+        inner.local_playing = active && is_playing;
     }
+    deck::on_playback(&app);
     if active {
         audio_guard::notify_playback_state(is_playing);
         if let Some(tray) = app.tray_by_id("main-tray") {
@@ -1052,6 +1079,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(rest) = deck::deck_args(args.get(1..).unwrap_or(&[])) {
+                // Deck command: act without showing or focusing the window.
+                deck::handle_forwarded(app, rest);
+                return;
+            }
             show_and_focus_main(app);
             if args.len() > 1 {
                 let state = app.state::<AppState>();
@@ -1099,7 +1131,10 @@ pub fn run() {
         .setup(|app| {
             load_settings(app.handle(), &app.state::<AppState>());
             let cli_args: Vec<String> = std::env::args().skip(1).collect();
-            if !cli_args.is_empty() {
+            // --deck <action> on a cold start: stay hidden in the tray and run the action once the player is ready.
+            let deck_cold = deck::deck_args(&cli_args);
+            let start_hidden = deck_cold.map(deck::queue_for_ready).unwrap_or(false);
+            if deck_cold.is_none() && !cli_args.is_empty() {
                 let state = app.state::<AppState>();
                 let tracks = ingest_cli_audio_args(&state, &cli_args);
                 if !tracks.is_empty() {
@@ -1162,6 +1197,8 @@ pub fn run() {
                             && sanitized.is_ready
                     };
 
+                    deck::on_playback(&app_for_playback);
+
                     if should_auto_return {
                         let _ = apply_view_mode(&app_for_playback, &app_state, ViewMode::Normal);
                     } else {
@@ -1200,6 +1237,7 @@ pub fn run() {
                 .theme(Some(Theme::Dark))
                 .effects(effects)
                 .center()
+                .visible(!start_hidden)
                 .build()?;
 
             const SHARED_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion";
@@ -1289,6 +1327,11 @@ pub fn run() {
             setup_tray(app.handle())?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running YouTube Music Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building YouTube Music Desktop")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                deck::clear();
+            }
+        });
 }

@@ -1423,6 +1423,14 @@
       'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-like button'
     );
     const isLiked = likeBtn ? likeBtn.getAttribute('aria-pressed') === 'true' : false;
+    const dislikeBtn = document.querySelector(
+      'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-dislike button'
+    );
+    const isDisliked = dislikeBtn ? dislikeBtn.getAttribute('aria-pressed') === 'true' : false;
+    // Only report shuffle when the page exposes a pressed state for it; otherwise null (unknown).
+    const shuffleBtn = document.querySelector('ytmusic-player-bar .shuffle');
+    const shufflePressed = shuffleBtn ? shuffleBtn.getAttribute('aria-pressed') : null;
+    const isShuffled = shufflePressed === 'true' ? true : shufflePressed === 'false' ? false : null;
 
     const playerBar = document.querySelector('ytmusic-player-bar');
     const rawRepeat = String(
@@ -1492,6 +1500,8 @@
       volume,
       isMuted,
       isLiked,
+      isDisliked,
+      isShuffled,
       repeat,
       videoId,
       playlistId,
@@ -1520,6 +1530,8 @@
       Math.round(state.volume * 1000),
       state.isMuted ? '1' : '0',
       state.isLiked ? '1' : '0',
+      state.isDisliked ? '1' : '0',
+      String(state.isShuffled),
       state.repeat,
       state.videoId,
       state.playlistId,

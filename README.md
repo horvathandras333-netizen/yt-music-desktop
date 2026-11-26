@@ -40,6 +40,17 @@ Installer bundles (when run without `--no-bundle`): `src-tauri/target/release/bu
 
 Future releases can be automated by pushing a version tag (`git tag v0.1.1 && git push origin v0.1.1`) or running `.github/workflows/release.yml`.
 
+## Deck control (H4NDR3X Deck)
+
+`yt-music-desktop.exe --deck <action> [value]` controls the running app without showing or focusing its window.
+Actions: `play_pause`, `pause`, `next`, `prev`, `like`, `dislike`, `shuffle`, `repeat`, `mute_toggle`, `toggle_mini`, `show`, `volume <0-100>`.
+`show` focuses the window; `toggle_mini` shows a hidden window (without focus) when it opens the mini-player.
+Playback actions also work for local files. like, dislike, shuffle and repeat act on the YouTube Music page only; volume does not reach the local player.
+If the app is not running, the launch starts it hidden in the tray and runs the action once the player is ready (dropped after 2 minutes, for example when the engine never becomes ready). `show` starts it visible.
+
+The app writes `%LOCALAPPDATA%\yt-music-desktop\deck-state.json` (temp file + rename, at most every 5 s when nothing changed, removed on quit) with only the fields it knows:
+`source` ("ytm" or "local"), `title`, `artist`, `album`, `liked`, `disliked`, `shuffle` (only when the page exposes it), `repeat` ("off"|"all"|"one"), `playing`, `volume` (0-100), `muted`, `miniPlayer`, `updatedMs`.
+Test-only override: `YTM_DECK_STATE_FILE=<path>`.
 ## Lessons & Pre-Ship Checklist
 
 - **2026-11-14 (Never ship before reviewing and testing):** never hand over a build or report a fix as done without completing all steps below after the *final* edit:
