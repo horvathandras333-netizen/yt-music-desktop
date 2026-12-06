@@ -376,6 +376,14 @@ function stopLocalPlayback() {
   reportLocalStateToHost(false);
 }
 
+function likeCurrentAction() {
+  if (activeSource === 'local') {
+    showToast('Likes work on YouTube Music songs only');
+    return;
+  }
+  void api.playerAction('like');
+}
+
 function playLocalTrackAt(queue: LocalTrack[], index: number) {
   if (index < 0 || index >= queue.length) return;
   localQueue = queue.slice();
@@ -574,7 +582,12 @@ function commitPlayStat(meta: Omit<PlayStatEntry, 'count' | 'lastPlayedAt'>) {
 
 function recordPlaySessionTick(pb: PlaybackState) {
   const now = Date.now();
-  const isTrackActive = Boolean(pb.videoId && pb.title && !pb.title.startsWith('Skipping ad'));
+  const isTrackActive = Boolean(
+    pb.videoId &&
+      pb.title &&
+      !pb.title.startsWith('Skipping ad') &&
+      !pb.videoId.startsWith('local:')
+  );
 
   if (pb.videoId !== activePlayVideoId) {
     if (activePlayMeta && !activePlayRecorded && activePlayAccumMs >= 3000) {
@@ -623,7 +636,7 @@ function recordPlaySessionTick(pb: PlaybackState) {
 function buildFrequentHomeShelf(homeRes: BrowseResponse): MediaShelf | null {
   const stats = readPlayStats();
   const rankedStats = Object.values(stats)
-    .filter((entry) => entry.videoId && entry.title)
+    .filter((entry) => entry.videoId && entry.title && !entry.videoId.startsWith('local:'))
     .sort((a, b) => b.count - a.count || b.lastPlayedAt - a.lastPlayedAt);
 
   const items: MediaItem[] = [];
@@ -1086,10 +1099,15 @@ function canDeleteFromPlaylist(item: MediaItem, cfg?: RemoveTrackConfig): cfg is
   return Boolean(cfg && item.videoId && (!cfg.requireSetId || Boolean(item.setVideoId)));
 }
 
+// A filter typed on a playlist page blocks reorder there, but never in the Now Playing queue.
+function filterBlocksReorder(): boolean {
+  return Boolean(browseFilterText) && currentRoute().kind !== 'stage';
+}
+
 function canReorderTrack(item: MediaItem, cfg?: RemoveTrackConfig): boolean {
   return Boolean(
     cfg?.canReorder &&
-      !browseFilterText &&
+      !filterBlocksReorder() &&
       item.videoId &&
       (!cfg.requireSetId || Boolean(item.setVideoId))
   );
@@ -1125,6 +1143,7 @@ function buildMediaCard(
     fab.innerHTML = '<svg viewBox="0 0 16 16"><polygon points="4.5,3 4.5,13 13,8" fill="currentColor"/></svg>';
     fab.addEventListener('click', (e) => {
       e.stopPropagation();
+      stopLocalPlayback();
       void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId);
     });
     wrap.append(fab);
@@ -1332,6 +1351,7 @@ function buildTrackRow(
     if (onActivate) {
       onActivate();
     } else if (item.videoId) {
+      stopLocalPlayback();
       void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId);
     } else {
       openItem(item);
@@ -1367,7 +1387,7 @@ function attachPlaylistDragReorder(
   onDropReorder: (fromIdx: number, toIdx: number) => void
 ) {
   container.addEventListener('pointerdown', (startEvent) => {
-    if (startEvent.button !== 0 || browseFilterText) return;
+    if (startEvent.button !== 0 || filterBlocksReorder()) return;
     const rawTarget = startEvent.target as HTMLElement | null;
     if (!rawTarget) return;
     const onGrip = Boolean(rawTarget.closest('.drag-handle, .drag-grip'));
@@ -1839,9 +1859,10 @@ async function renderHomeOrExplore(kind: 'home' | 'explore', seq: number) {
       const actions = makeEl('div', 'hero-actions');
       if (firstItem.videoId || firstItem.playlistId) {
         const playBtn = makeEl('button', 'fluent-btn primary', 'Play Now');
-        playBtn.addEventListener('click', () =>
-          void api.playMedia(firstItem.videoId, firstItem.playlistId)
-        );
+        playBtn.addEventListener('click', () => {
+          stopLocalPlayback();
+          void api.playMedia(firstItem.videoId, firstItem.playlistId);
+        });
         actions.append(playBtn);
       }
       if (firstItem.browseId) {
@@ -2131,7 +2152,10 @@ async function renderBrowse(route: RouteEntry, seq: number) {
         const actions = makeEl('div', 'hero-actions');
         if (playId || listId) {
           const playBtn = makeEl('button', 'fluent-btn primary', 'Play All');
-          playBtn.addEventListener('click', () => void api.playMedia(playId, listId));
+          playBtn.addEventListener('click', () => {
+            stopLocalPlayback();
+            void api.playMedia(playId, listId);
+          });
           actions.append(playBtn);
         }
         if (isEditablePlaylist) {
@@ -2160,7 +2184,10 @@ async function renderBrowse(route: RouteEntry, seq: number) {
         const actions = makeEl('div', 'hero-actions');
         if (playId || listId) {
           const playBtn = makeEl('button', 'fluent-btn primary', 'Play All');
-          playBtn.addEventListener('click', () => void api.playMedia(playId, listId));
+          playBtn.addEventListener('click', () => {
+            stopLocalPlayback();
+            void api.playMedia(playId, listId);
+          });
           actions.append(playBtn);
         }
         if (isEditablePlaylist) {
@@ -2598,6 +2625,8 @@ async function handleMoveQueueItem(fromListIdx: number, toListIdx: number) {
 }
 
 async function renderNowPlayingStage(seq: number) {
+  // A playlist filter hides reorder grips through this class; the queue must not inherit it.
+  mainStage.classList.remove('browse-filtered');
   mainStage.replaceChildren();
   const wrap = makeEl('div', 'stage-view');
 
@@ -2664,8 +2693,14 @@ async function renderNowPlayingStage(seq: number) {
   }
 
   const key = `${currentPlayback.videoId}|${currentPlayback.playlistId}`;
+  // A queue fetched before the player's live queue was ready has no queue positions (no reorder
+  // or remove). Fetch it again instead of keeping it until the next track.
+  const queueLacksPositions =
+    activeSource === 'ytm' &&
+    Boolean(cachedNext?.tracks.length) &&
+    !cachedNext!.tracks.some((t) => t.queueIndex !== undefined);
   try {
-    if (!cachedNext || cachedQueueKey !== key) {
+    if (!cachedNext || cachedQueueKey !== key || queueLacksPositions) {
       panelBody.replaceChildren(
         makeEl('div', 'empty-state', stageTab === 'queue' ? 'Loading Up Next...' : 'Loading lyrics...')
       );
@@ -2835,7 +2870,10 @@ async function renderLocalFiles(seq: number) {
       if (updated) {
         localLibrary = updated;
         if (updated.tracks.length > 0) {
-          playLocalTrackAt(updated.tracks, 0);
+          const pickedIdx = updated.pickedIds?.length
+            ? updated.tracks.findIndex((t) => updated.pickedIds!.includes(t.id))
+            : -1;
+          playLocalTrackAt(updated.tracks, pickedIdx >= 0 ? pickedIdx : 0);
         }
         void renderCurrentRoute();
       }
@@ -3457,6 +3495,8 @@ function openSleepMenu() {
   sleepMenu.style.top = `${top}px`;
 }
 
+let lastAccountKey = '';
+
 function renderPlayback(pb: PlaybackState) {
   const prevReady = currentPlayback.isReady;
   const prevSignedIn = currentPlayback.isSignedIn;
@@ -3591,6 +3631,17 @@ function renderPlayback(pb: PlaybackState) {
     miniTime.textContent = `${formatTime(pb.currentTime)} / ${formatTime(pb.duration)}`;
   }
 
+  // Signing in, out or switching Google account: drop cached pages of the previous account.
+  if (activeSource !== 'local' && pb.isReady && (!pb.isSignedIn || pb.avatarUrl)) {
+    const accountKey = pb.isSignedIn ? pb.avatarUrl || '' : 'signed-out';
+    if (lastAccountKey && accountKey !== lastAccountKey) {
+      invalidateBrowseCache();
+      void renderCurrentRoute();
+      if (pb.isSignedIn) void loadSidebarPlaylists();
+    }
+    lastAccountKey = accountKey;
+  }
+
   // Load once ytm becomes ready, and refresh when the user signs in. Only on those
   // transitions: playback events arrive every second or two.
   if (pb.isReady && (!prevReady || (pb.isSignedIn && !prevSignedIn))) {
@@ -3619,7 +3670,11 @@ function renderShellState(state: ShellState) {
   togglePauseTray.checked = Boolean(state.pauseOnTrayClose);
   toggleAot.checked = state.alwaysOnTop;
   toggleAds.checked = state.minimizeAds;
-  renderPlayback(state.playback);
+  if (activeSource === 'local') {
+    syncLocalPlaybackToUi();
+  } else {
+    renderPlayback(state.playback);
+  }
 }
 
 // Playlist Save / Add Songs / Remove Helpers
@@ -3779,11 +3834,12 @@ async function commitAddToPlaylist(
   allowDuplicate: boolean
 ) {
   if (!activeModalTrack || modalBusy) return;
+  const track = activeModalTrack;
   modalBusy = true;
   plModalBanner.classList.add('hidden');
   renderPlaylistModalOptions();
   try {
-    const res = await api.addToPlaylist(playlistId, activeModalTrack.videoId, allowDuplicate);
+    const res = await api.addToPlaylist(playlistId, track.videoId, allowDuplicate);
     if (!res.ok && res.status === 'duplicate') {
       modalBusy = false;
       renderPlaylistModalOptions();
@@ -3793,7 +3849,7 @@ async function commitAddToPlaylist(
       });
       return;
     }
-    const trackTitle = activeModalTrack.title;
+    const trackTitle = track.title;
     recordRecentPlaylistId(playlistId);
     closePlaylistModal();
     invalidateBrowseCache(playlistId);
@@ -4107,7 +4163,10 @@ function openItemContextMenu(
     entries.push({
       label: 'Play',
       icon: CTX_ICON_PLAY,
-      onClick: () => void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId),
+      onClick: () => {
+        stopLocalPlayback();
+        void api.playMedia(item.videoId, item.playlistId || fallbackPlaylistId);
+      },
     });
   }
 
@@ -4119,6 +4178,7 @@ function openItemContextMenu(
         void api
           .addToQueue(item.videoId, 'next')
           .then((res) => {
+            if (res.mode === 'played') stopLocalPlayback();
             cachedQueueKey = '';
             showToast(
               res.mode === 'played'
@@ -4139,6 +4199,7 @@ function openItemContextMenu(
         void api
           .addToQueue(item.videoId, 'end')
           .then((res) => {
+            if (res.mode === 'played') stopLocalPlayback();
             cachedQueueKey = '';
             showToast(
               res.mode === 'played'
@@ -4157,6 +4218,7 @@ function openItemContextMenu(
       icon: CTX_ICON_RADIO,
       onClick: () => {
         cachedQueueKey = '';
+        stopLocalPlayback();
         void api
           .startRadio(item.videoId)
           .then(() => showToast(`Started radio from "${item.title}"`))
@@ -4192,7 +4254,7 @@ function openItemContextMenu(
     }
   }
 
-  if (reorderCtx && !browseFilterText && reorderCtx.total > 1) {
+  if (reorderCtx && !filterBlocksReorder() && reorderCtx.total > 1) {
     entries.push({ sep: true });
     if (reorderCtx.index > 0) {
       entries.push({
@@ -4723,7 +4785,7 @@ npRailArtist.addEventListener('click', () => {
   if (!currentPlayback.artist) return;
   openArtistTarget(currentPlayback.artist, currentPlayback.artistBrowseId);
 });
-npRailLike.addEventListener('click', () => void api.playerAction('like'));
+npRailLike.addEventListener('click', () => likeCurrentAction());
 npRailAdd.addEventListener('click', () => {
   if (!currentPlayback.videoId) return;
   openAddToPlaylistModal({
@@ -4741,7 +4803,7 @@ npRailQueueOpen.addEventListener('click', () => {
   stageTab = 'queue';
   navigateTo({ kind: 'stage' });
 });
-pbLike.addEventListener('click', () => void api.playerAction('like'));
+pbLike.addEventListener('click', () => likeCurrentAction());
 pbAddPlaylist.addEventListener('click', () => {
   if (!currentPlayback.videoId) return;
   openAddToPlaylistModal({
@@ -4929,7 +4991,7 @@ toggleAot.addEventListener('change', () => void api.toggleAlwaysOnTop());
 el('mini-pin').addEventListener('click', () => void api.toggleAlwaysOnTop());
 el('mini-expand').addEventListener('click', () => void api.toggleMiniPlayer());
 el('mini-close').addEventListener('click', () => void api.windowAction('close'));
-el('mini-like').addEventListener('click', () => void api.playerAction('like'));
+el('mini-like').addEventListener('click', () => likeCurrentAction());
 miniShuffle.addEventListener('click', triggerShuffleAction);
 el('mini-prev').addEventListener('click', () => {
   if (activeSource === 'local') localPrev();
@@ -5034,6 +5096,7 @@ window.addEventListener('keydown', (e) => {
     }
   } else if (!typing && !e.ctrlKey && !e.altKey && !e.metaKey) {
     if (e.code === 'Space') {
+      if (e.defaultPrevented) return;
       e.preventDefault();
       if (activeSource === 'local') localPlayPause();
       else void api.playerAction('play_pause');

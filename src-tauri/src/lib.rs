@@ -469,15 +469,22 @@ fn run_ytm_player_action(app: &AppHandle, action: &str) {
         "shuffle" => {
             r#"(() => {
                 const btn = document.querySelector('ytmusic-player-bar .shuffle');
-                if (btn) btn.click();
+                const target = btn?.querySelector('button') || btn;
+                if (target) {
+                    target.click();
+                    setTimeout(() => window.__ytmEmitPlayback?.(), 50);
+                    setTimeout(() => window.__ytmEmitPlayback?.(), 200);
+                }
             })()"#
         }
         "repeat" => {
             r#"(() => {
                 const btn = document.querySelector('ytmusic-player-bar .repeat');
-                if (btn) {
-                    btn.click();
-                    setTimeout(() => window.__ytmEmitPlayback?.(), 40);
+                const target = btn?.querySelector('button') || btn;
+                if (target) {
+                    target.click();
+                    setTimeout(() => window.__ytmEmitPlayback?.(), 50);
+                    setTimeout(() => window.__ytmEmitPlayback?.(), 200);
                 }
             })()"#
         }
@@ -728,7 +735,11 @@ async fn scan_local_music(
         inner.local_index.tracks_by_id = index_map;
     }
 
-    Ok(local_music::LocalLibraryResponse { folders, tracks })
+    Ok(local_music::LocalLibraryResponse {
+        folders,
+        tracks,
+        picked_ids: Vec::new(),
+    })
 }
 
 #[tauri::command]
@@ -786,7 +797,11 @@ async fn pick_local_folder(
         inner.local_index.tracks_by_id = index_map;
     }
 
-    Ok(Some(local_music::LocalLibraryResponse { folders, tracks }))
+    Ok(Some(local_music::LocalLibraryResponse {
+        folders,
+        tracks,
+        picked_ids: Vec::new(),
+    }))
 }
 
 #[tauri::command]
@@ -814,6 +829,11 @@ async fn pick_local_files(
         return Ok(None);
     }
 
+    let picked_canonical: Vec<std::path::PathBuf> = files
+        .iter()
+        .map(|f| std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()))
+        .collect();
+
     let (folders, loose) = {
         let mut inner = state.inner.lock().unwrap();
         for f in files {
@@ -836,12 +856,26 @@ async fn pick_local_files(
     .await
     .map_err(|e| e.to_string())?;
 
+    let picked_ids: Vec<String> = picked_canonical
+        .iter()
+        .filter_map(|p| {
+            index_map
+                .iter()
+                .find(|(_, path)| *path == p)
+                .map(|(id, _)| id.clone())
+        })
+        .collect();
+
     {
         let mut inner = state.inner.lock().unwrap();
         inner.local_index.tracks_by_id = index_map;
     }
 
-    Ok(Some(local_music::LocalLibraryResponse { folders, tracks }))
+    Ok(Some(local_music::LocalLibraryResponse {
+        folders,
+        tracks,
+        picked_ids,
+    }))
 }
 
 #[tauri::command]
@@ -883,7 +917,11 @@ async fn remove_local_folder(
         inner.local_index.tracks_by_id = index_map;
     }
 
-    Ok(local_music::LocalLibraryResponse { folders, tracks })
+    Ok(local_music::LocalLibraryResponse {
+        folders,
+        tracks,
+        picked_ids: Vec::new(),
+    })
 }
 
 fn ingest_cli_audio_args(state: &AppState, args: &[String]) -> Vec<local_music::LocalTrack> {

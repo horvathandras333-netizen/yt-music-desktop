@@ -156,4 +156,5 @@ export interface LocalTrack {
 export interface LocalLibraryResponse {
   folders: string[];
   tracks: LocalTrack[];
+  pickedIds?: string[];
 }

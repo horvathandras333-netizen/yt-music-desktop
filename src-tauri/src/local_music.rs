@@ -36,6 +36,8 @@ pub struct LocalTrack {
 pub struct LocalLibraryResponse {
     pub folders: Vec<String>,
     pub tracks: Vec<LocalTrack>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub picked_ids: Vec<String>,
 }
 
 #[derive(Default)]

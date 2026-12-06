@@ -1427,12 +1427,20 @@
       'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-dislike button'
     );
     const isDisliked = dislikeBtn ? dislikeBtn.getAttribute('aria-pressed') === 'true' : false;
-    // Only report shuffle when the page exposes a pressed state for it; otherwise null (unknown).
+    const playerBar = document.querySelector('ytmusic-player-bar');
     const shuffleBtn = document.querySelector('ytmusic-player-bar .shuffle');
     const shufflePressed = shuffleBtn ? shuffleBtn.getAttribute('aria-pressed') : null;
-    const isShuffled = shufflePressed === 'true' ? true : shufflePressed === 'false' ? false : null;
+    const isShuffled =
+      typeof playerBar?.shuffleOn === 'boolean'
+        ? playerBar.shuffleOn
+        : typeof playerBar?.shuffleEnabled === 'boolean'
+          ? playerBar.shuffleEnabled
+          : shufflePressed === 'true'
+            ? true
+            : shufflePressed === 'false'
+              ? false
+              : null;
 
-    const playerBar = document.querySelector('ytmusic-player-bar');
     const rawRepeat = String(
       playerBar?.repeatMode ?? playerBar?.queue?.repeatMode ?? ''
     ).toUpperCase();
