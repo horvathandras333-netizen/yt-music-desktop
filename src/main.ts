@@ -3664,6 +3664,7 @@ function renderPlayback(pb: PlaybackState) {
 
 function renderShellState(state: ShellState) {
   appRoot.dataset.mode = state.mode;
+  appRoot.dataset.maximized = String(state.isMaximized);
   btnPin.classList.toggle('active', state.alwaysOnTop);
   miniPin.classList.toggle('active', state.alwaysOnTop);
   toggleTray.checked = state.closeToTray;
@@ -4672,6 +4673,15 @@ document.querySelectorAll<HTMLButtonElement>('[data-win]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const act = btn.dataset.win as 'minimize' | 'maximize' | 'close';
     if (act) void api.windowAction(act);
+  });
+});
+
+// Top-edge resize zones (index.html, .top-resize)
+document.querySelectorAll<HTMLElement>('[data-resize]').forEach((zone) => {
+  zone.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    void api.startResize(zone.dataset.resize as 'North' | 'NorthWest' | 'NorthEast');
   });
 });
 

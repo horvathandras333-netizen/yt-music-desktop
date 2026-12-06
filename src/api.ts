@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
    AddToPlaylistOptionsResponse,
   AddToPlaylistResult,
@@ -100,6 +101,8 @@ export const api = {
   }) => invoke('update_settings', settings),
   windowAction: (action: 'minimize' | 'maximize' | 'close' | 'quit') =>
     invoke('window_action', { action }),
+  startResize: (direction: 'North' | 'NorthWest' | 'NorthEast') =>
+    getCurrentWindow().startResizeDragging(direction),
 
   fetchHome: () => ytmRpc<BrowseResponse>('home'),
   fetchExplore: () => ytmRpc<BrowseResponse>('explore'),

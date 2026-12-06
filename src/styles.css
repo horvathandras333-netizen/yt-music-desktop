@@ -92,6 +92,37 @@ body,
   display: none;
 }
 
+/* Top-edge resize zones. Off when maximized and in the mini-player, which cannot be resized. */
+.top-resize {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  display: flex;
+  z-index: 10000;
+}
+
+.top-resize [data-resize='North'] {
+  flex: 1;
+  cursor: ns-resize;
+}
+
+.top-resize [data-resize='NorthWest'] {
+  width: 12px;
+  cursor: nwse-resize;
+}
+
+.top-resize [data-resize='NorthEast'] {
+  width: 12px;
+  cursor: nesw-resize;
+}
+
+#app[data-mode='mini_player'] .top-resize,
+#app[data-maximized='true'] .top-resize {
+  display: none;
+}
+
 /* Custom thin Fluent scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

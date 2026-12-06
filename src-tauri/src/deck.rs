@@ -2,7 +2,8 @@
 //!
 //! * `yt-music-desktop.exe --deck <action> [value]` is forwarded by the single-instance plugin to the running app,
 //!   which performs the action without showing or focusing the window (except `show`, and `toggle_mini` when it
-//!   opens the mini-player on a hidden window, which is shown without taking focus).
+//!   opens the mini-player on a hidden window, which is shown without taking focus; `toggle_mini` on a
+//!   minimized window restores it from the taskbar, also without taking focus).
 //! * When the app is not running, a `--deck` launch starts it hidden in the tray and performs the action once the
 //!   player engine is ready (dropped after two minutes, for example when nobody is signed in).
 //! * Whenever playback state changes the app writes `deck-state.json` (atomic: temp file + rename) for the deck.

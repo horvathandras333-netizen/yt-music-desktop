@@ -7,6 +7,11 @@
   </head>
   <body>
     <div id="app" data-mode="normal">
+      <!-- Top-edge resize zones: the frameless window's own top grab band is 1 px high -->
+      <div class="top-resize">
+        <span data-resize="NorthWest"></span><span data-resize="North"></span><span data-resize="NorthEast"></span>
+      </div>
+
       <!-- Dynamic ambient artwork backdrop -->
       <div class="ambient-bg" id="ambient-bg"></div>
       <div class="ambient-overlay"></div>

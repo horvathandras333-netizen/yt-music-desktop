@@ -45,7 +45,7 @@ Future releases can be automated by pushing a version tag (`git tag v0.2.2 && gi
 
 `yt-music-desktop.exe --deck <action> [value]` controls the running app without showing or focusing its window.
 Actions: `play_pause`, `pause`, `next`, `prev`, `like`, `dislike`, `shuffle`, `repeat`, `mute_toggle`, `toggle_mini`, `show`, `volume <0-100>`.
-`show` focuses the window; `toggle_mini` shows a hidden window (without focus) when it opens the mini-player.
+`show` focuses the window; `toggle_mini` shows a hidden window (without focus) when it opens the mini-player, and restores a minimized window from the taskbar (without focus).
 Playback actions also work for local files. `like`, `dislike`, `shuffle` and `repeat` act on the YouTube Music page only; volume does not reach the local player.
 If the app is not running, the launch starts it hidden in the tray and runs the action once the player is ready (dropped after 2 minutes, for example when the engine never becomes ready). `show` starts it visible.
 

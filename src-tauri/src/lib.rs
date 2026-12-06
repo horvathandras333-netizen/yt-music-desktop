@@ -118,6 +118,40 @@ struct PersistedSettings {
     minimize_ads: bool,
     #[serde(default)]
     local_folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<SavedWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mini_position: Option<(i32, i32)>,
+}
+
+/// Where the normal window last sat (its restored rect when it was maximized), for the next start.
+/// Position is the outer top-left in physical pixels; size is the inner size in logical pixels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedWindow {
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+    #[serde(default)]
+    maximized: bool,
+}
+
+fn persisted_settings(inner: &InnerState) -> PersistedSettings {
+    PersistedSettings {
+        close_to_tray: inner.close_to_tray,
+        pause_on_tray_close: inner.pause_on_tray_close,
+        minimize_ads: inner.minimize_ads,
+        local_folders: inner.local_folders.clone(),
+        window: inner.saved_normal_pos.map(|(x, y)| SavedWindow {
+            x,
+            y,
+            width: inner.saved_normal_size.0,
+            height: inner.saved_normal_size.1,
+            maximized: inner.saved_normal_maximized,
+        }),
+        mini_position: inner.saved_mini_pos,
+    }
 }
 
 fn make_relay_token() -> String {
@@ -148,7 +182,22 @@ fn load_settings(app: &AppHandle, state: &AppState) {
         inner.pause_on_tray_close = saved.pause_on_tray_close;
         inner.minimize_ads = saved.minimize_ads;
         inner.local_folders = saved.local_folders;
+        if let Some(w) = saved.window {
+            if w.width.is_finite() && w.height.is_finite() {
+                inner.saved_normal_size = (w.width.clamp(760.0, 16000.0), w.height.clamp(520.0, 16000.0));
+                inner.saved_normal_pos = Some((w.x, w.y));
+                inner.saved_normal_maximized = w.maximized;
+            }
+        }
+        inner.saved_mini_pos = saved.mini_position;
     }
+}
+
+/// Writes the settings file with the window placement as it is tracked now.
+fn save_window_geometry(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let saved = persisted_settings(&state.inner.lock().unwrap());
+    save_settings(app, &saved);
 }
 
 fn save_settings(app: &AppHandle, settings: &PersistedSettings) {
@@ -181,6 +230,14 @@ struct InnerState {
     /// events from the old, still-signed-in YTM page cannot end the flow early.
     auth_left_ytm: bool,
     saved_normal_size: (f64, f64),
+    /// Outer top-left of the normal window while it is not maximized (physical pixels).
+    saved_normal_pos: Option<(i32, i32)>,
+    saved_normal_maximized: bool,
+    /// Where the mini-player was last left (physical pixels).
+    saved_mini_pos: Option<(i32, i32)>,
+    /// True while apply_view_mode moves and resizes the window itself, so the half-way
+    /// positions are not remembered.
+    geometry_transition: bool,
     playback: PlaybackState,
     local_folders: Vec<String>,
     loose_local_files: Vec<String>,
@@ -206,6 +263,10 @@ impl Default for AppState {
                 auto_return_from_auth: false,
                 auth_left_ytm: false,
                 saved_normal_size: (1280.0, 840.0),
+                saved_normal_pos: None,
+                saved_normal_maximized: false,
+                saved_mini_pos: None,
+                geometry_transition: false,
                 playback: PlaybackState::default(),
                 local_folders: Vec::new(),
                 loose_local_files: Vec::new(),
@@ -268,6 +329,242 @@ fn emit_shell_state(app: &AppHandle, state: &AppState) {
     deck::write_state(app);
 }
 
+/// Maximized and minimized state straight from Windows. The window library's own flags are
+/// still the old ones while a Moved event is delivered, so a window on its way to maximized
+/// looked like a normal window sitting at -8,-8 with the full screen as its size.
+#[cfg(windows)]
+fn native_window_state(window: &Window) -> (bool, bool) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsZoomed(hwnd: *mut std::ffi::c_void) -> i32;
+        fn IsIconic(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    match window.hwnd() {
+        Ok(hwnd) => unsafe { (IsZoomed(hwnd.0 as _) != 0, IsIconic(hwnd.0 as _) != 0) },
+        Err(_) => (
+            window.is_maximized().unwrap_or(false),
+            window.is_minimized().unwrap_or(false),
+        ),
+    }
+}
+
+#[cfg(not(windows))]
+fn native_window_state(window: &Window) -> (bool, bool) {
+    (
+        window.is_maximized().unwrap_or(false),
+        window.is_minimized().unwrap_or(false),
+    )
+}
+
+/// Makes sure the window really is always-on-top. While another app is in front, Windows
+/// ignores the first topmost request for this window (measured: the topmost style bit never
+/// appears, also for a request from outside the app), so the first mini-player opened from the
+/// deck or the tray sat behind other windows. A not-topmost request followed at once by a
+/// topmost request is honoured; a topmost request alone, or after HWND_TOP, is not.
+#[cfg(windows)]
+fn ensure_topmost(window: &Window) {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+        fn SetWindowPos(hwnd: *mut c_void, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: isize = 0x8;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE_NOMOVE_NOACTIVATE: u32 = 0x0001 | 0x0002 | 0x0010;
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as *mut c_void;
+    unsafe {
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST == 0 {
+            SetWindowPos(hwnd, HWND_NOTOPMOST as *mut c_void, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_NOACTIVATE);
+            SetWindowPos(hwnd, HWND_TOPMOST as *mut c_void, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_NOACTIVATE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_topmost(_window: &Window) {}
+
+/// Brings a minimized window back without giving it keyboard focus. With `stay_hidden`, a
+/// window that was also hidden in the tray is hidden again at once.
+#[cfg(windows)]
+fn restore_without_focus(window: &Window, stay_hidden: bool) {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    if let Ok(hwnd) = window.hwnd() {
+        let hwnd = hwnd.0 as *mut c_void;
+        unsafe {
+            let was_hidden = IsWindowVisible(hwnd) == 0;
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if stay_hidden && was_hidden {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_without_focus(window: &Window, _stay_hidden: bool) {
+    let _ = window.unminimize();
+}
+
+/// Puts the still-hidden window where the last run left it and shows it (maximized or not) in
+/// one synchronous Windows call. Moving and then maximizing through the window library did not
+/// stick at start: the restore position stayed the screen centre.
+#[cfg(windows)]
+fn place_window_at_start(window: &Window, pos: Option<(i32, i32)>, maximized: bool) {
+    use std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct RectL {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Placement {
+        length: u32,
+        flags: u32,
+        show_cmd: u32,
+        min: Point,
+        max: Point,
+        normal: RectL,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowPlacement(hwnd: *mut c_void, placement: *mut Placement) -> i32;
+        fn SetWindowPlacement(hwnd: *mut c_void, placement: *const Placement) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut RectL) -> i32;
+    }
+    const SW_SHOWNORMAL: u32 = 1;
+    const SW_SHOWMAXIMIZED: u32 = 3;
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as *mut c_void;
+    let mut placement = Placement {
+        length: std::mem::size_of::<Placement>() as u32,
+        ..Default::default()
+    };
+    let mut on_screen = RectL::default();
+    unsafe {
+        if GetWindowPlacement(hwnd, &mut placement) == 0 || GetWindowRect(hwnd, &mut on_screen) == 0 {
+            return;
+        }
+        if let Some((x, y)) = pos {
+            // The placement rect is in workspace coordinates: shifted when the taskbar is at
+            // the top or left. The window is in its normal state here, so the two rects differ
+            // by exactly that shift.
+            let (dx, dy) = (placement.normal.left - on_screen.left, placement.normal.top - on_screen.top);
+            let (w, h) = (
+                placement.normal.right - placement.normal.left,
+                placement.normal.bottom - placement.normal.top,
+            );
+            placement.normal = RectL {
+                left: x + dx,
+                top: y + dy,
+                right: x + dx + w,
+                bottom: y + dy + h,
+            };
+        }
+        placement.flags = 0;
+        placement.show_cmd = if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL };
+        SetWindowPlacement(hwnd, &placement);
+    }
+}
+
+#[cfg(not(windows))]
+fn place_window_at_start(window: &Window, pos: Option<(i32, i32)>, maximized: bool) {
+    if let Some((x, y)) = pos {
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    }
+    if maximized {
+        let _ = window.maximize();
+    }
+}
+
+/// Remembers where the normal window and the mini-player sit, for mini-player round trips and
+/// the next start. Window getters run before the state lock is taken (see apply_view_mode).
+fn track_window_geometry(window: &Window, state: &AppState) {
+    let (is_max, is_min) = native_window_state(window);
+    let (Ok(pos), Ok(size), Ok(scale)) = (window.outer_position(), window.inner_size(), window.scale_factor())
+    else {
+        return;
+    };
+    // A minimized window reports -32000,-32000 and no size.
+    if is_min || pos.x <= -30000 || pos.y <= -30000 {
+        return;
+    }
+    let mut inner = state.inner.lock().unwrap();
+    if inner.geometry_transition {
+        return;
+    }
+    if inner.mode == ViewMode::MiniPlayer {
+        inner.saved_mini_pos = Some((pos.x, pos.y));
+        return;
+    }
+    inner.saved_normal_maximized = is_max;
+    if !is_max && size.width > 0 && size.height > 0 {
+        inner.saved_normal_pos = Some((pos.x, pos.y));
+        inner.saved_normal_size = (
+            (size.width as f64 / scale).max(680.0),
+            (size.height as f64 / scale).max(480.0),
+        );
+    }
+}
+
+/// Returns a remembered position unchanged while part of the window would still show on a
+/// connected screen with its top edge reachable; otherwise centres it on the primary screen.
+/// `size` is the window's inner size in logical pixels.
+fn on_screen_pos(window: &Window, pos: (i32, i32), size: (f64, f64)) -> (i32, i32) {
+    let Ok(monitors) = window.available_monitors() else {
+        return pos;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let (w, h) = ((size.0 * scale) as i32, (size.1 * scale) as i32);
+    let visible = monitors.iter().any(|m| {
+        let (mx, my) = (m.position().x, m.position().y);
+        let (mw, mh) = (m.size().width as i32, m.size().height as i32);
+        let overlap_w = (pos.0 + w).min(mx + mw) - pos.0.max(mx);
+        let overlap_h = (pos.1 + h).min(my + mh) - pos.1.max(my);
+        overlap_w >= w.min(120) && overlap_h >= h.min(60) && pos.1 >= my - 16
+    });
+    if visible {
+        return pos;
+    }
+    let target = window
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| monitors.into_iter().next());
+    match target {
+        Some(m) => (
+            m.position().x + ((m.size().width as i32 - w).max(0)) / 2,
+            m.position().y + ((m.size().height as i32 - h).max(0)) / 2,
+        ),
+        None => pos,
+    }
+}
+
 fn sync_webview_bounds(window: &Window, mode: ViewMode) {
     let Ok(phys_size) = window.inner_size() else {
         return;
@@ -314,6 +611,42 @@ fn apply_view_mode(app: &AppHandle, state: &AppState, next_mode: ViewMode) -> Re
     let mut target_min_size: Option<(f64, f64)> = None;
     let mut target_aot: Option<bool> = None;
     let mut target_resizable: Option<bool> = None;
+    let mut target_pos: Option<(i32, i32)> = None;
+    let mut unmaximize_first = false;
+    let mut maximize_after = false;
+
+    // Every window call stays outside the state lock. A call that resizes or moves the window
+    // runs the Resized/Moved handler, which takes the same lock: un-maximizing under the lock
+    // froze the app whenever the mini-player was opened from a maximized window.
+    let (mut is_max, mut is_min) = native_window_state(&window);
+    if is_min {
+        // Switching to or from the mini-player on a minimized window resized the minimized
+        // stub and left the window stranded at -32000,-32000. Bring it back first, without
+        // taking focus: the deck and the tray can ask for this in the background.
+        let cur_mode = state.inner.lock().unwrap().mode;
+        if cur_mode != next_mode
+            && (cur_mode == ViewMode::MiniPlayer || next_mode == ViewMode::MiniPlayer)
+        {
+            // A window that is also hidden in the tray stays hidden: only the deck's
+            // toggle_mini shows it, when it opens the mini-player (see deck.rs).
+            restore_without_focus(&window, true);
+            (is_max, is_min) = native_window_state(&window);
+        }
+    }
+    let raw_pos = window.outer_position().ok().map(|p| (p.x, p.y));
+    // A window can sit at the minimized parking spot (-32000,-32000) without being flagged
+    // minimized, when its style was rewritten while it was minimized (seen on a window that was
+    // minimized and then hidden). Its position and its 144x19 stub size mean nothing then.
+    let parked = raw_pos.map_or(false, |p| p.0 <= -30000 || p.1 <= -30000);
+    let cur_size = match (window.inner_size(), window.scale_factor()) {
+        (Ok(phys), Ok(scale)) if !is_min && !parked && phys.width > 0 && phys.height > 0 => {
+            Some((phys.width as f64 / scale, phys.height as f64 / scale))
+        }
+        _ => None,
+    };
+    let cur_pos = if is_min || parked { None } else { raw_pos };
+    // Where to put a parked window when no position was remembered: on_screen_pos centres it.
+    let unpark = parked.then_some((-32000, -32000));
 
     {
         let mut inner = state.inner.lock().unwrap();
@@ -323,21 +656,30 @@ fn apply_view_mode(app: &AppHandle, state: &AppState, next_mode: ViewMode) -> Re
         }
 
         if prev_mode == ViewMode::Normal || prev_mode == ViewMode::AuthWeb {
-            if let (Ok(phys), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
-                let is_max = window.is_maximized().unwrap_or(false);
-                if !is_max && phys.width > 0 && phys.height > 0 {
-                    inner.saved_normal_size = (
-                        (phys.width as f64 / scale).max(680.0),
-                        (phys.height as f64 / scale).max(480.0),
-                    );
-                }
+            // Not while minimized: the client area is then a 144x19 stub, not the window's size.
+            if let (Some((w, h)), false, false) = (cur_size, is_max, is_min) {
+                inner.saved_normal_size = (w.max(680.0), h.max(480.0));
             }
         }
+        // Remember where the window being left sits, so the way back can put it there again.
+        if prev_mode == ViewMode::MiniPlayer {
+            if let Some(pos) = cur_pos {
+                inner.saved_mini_pos = Some(pos);
+            }
+        } else if !is_min && !parked {
+            inner.saved_normal_maximized = is_max;
+            if let (Some(pos), false) = (cur_pos, is_max) {
+                inner.saved_normal_pos = Some(pos);
+            }
+        }
+        // Still minimized here only if it could not be brought back above: then it is left alone.
+        let leaving_mini = prev_mode == ViewMode::MiniPlayer && !is_min;
 
         match next_mode {
             ViewMode::MiniPlayer => {
-                if window.is_maximized().unwrap_or(false) {
-                    let _ = window.unmaximize();
+                unmaximize_first = is_max;
+                if !is_min {
+                    target_pos = inner.saved_mini_pos.or(unpark);
                 }
                 inner.always_on_top_before_mini = inner.always_on_top;
                 inner.always_on_top = true;
@@ -370,22 +712,43 @@ fn apply_view_mode(app: &AppHandle, state: &AppState, next_mode: ViewMode) -> Re
             }
         }
 
+        if leaving_mini {
+            target_pos = inner.saved_normal_pos.or(unpark);
+            maximize_after = inner.saved_normal_maximized;
+        }
+        inner.geometry_transition = true;
         inner.mode = next_mode;
     }
 
+    if unmaximize_first {
+        let _ = window.unmaximize();
+    }
     if let Some(resizable) = target_resizable {
         let _ = window.set_resizable(resizable);
     }
     if let Some((mw, mh)) = target_min_size {
         let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(mw, mh))));
     }
+    // Position before size, so the logical size is applied with the target screen's scale.
+    if let Some(pos) = target_pos {
+        let (x, y) = on_screen_pos(&window, pos, target_size.unwrap_or((MINI_WIDTH, MINI_HEIGHT)));
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    }
     if let Some((w, h)) = target_size {
         let _ = window.set_size(Size::Logical(LogicalSize::new(w, h)));
     }
+    if maximize_after {
+        let _ = window.maximize();
+    }
     if let Some(aot) = target_aot {
         let _ = window.set_always_on_top(aot);
+        if aot {
+            ensure_topmost(&window);
+        }
     }
 
+    state.inner.lock().unwrap().geometry_transition = false;
+    track_window_geometry(&window, state);
     sync_webview_bounds(&window, next_mode);
     emit_shell_state(app, state);
     Ok(())
@@ -668,6 +1031,9 @@ fn toggle_always_on_top(app: AppHandle, webview: Webview, state: State<AppState>
         inner.always_on_top
     };
     window.set_always_on_top(next).map_err(|e| e.to_string())?;
+    if next {
+        ensure_topmost(&window);
+    }
     emit_shell_state(&app, &state);
     Ok(())
 }
@@ -693,12 +1059,7 @@ fn update_settings(
         if let Some(v) = minimize_ads {
             inner.minimize_ads = v;
         }
-        PersistedSettings {
-            close_to_tray: inner.close_to_tray,
-            pause_on_tray_close: inner.pause_on_tray_close,
-            minimize_ads: inner.minimize_ads,
-            local_folders: inner.local_folders.clone(),
-        }
+        persisted_settings(&inner)
     };
     save_settings(&app, &saved);
     let ads_val = saved.minimize_ads;
@@ -771,12 +1132,7 @@ async fn pick_local_folder(
         {
             inner.local_folders.push(folder_str);
         }
-        let saved = PersistedSettings {
-            close_to_tray: inner.close_to_tray,
-            pause_on_tray_close: inner.pause_on_tray_close,
-            minimize_ads: inner.minimize_ads,
-            local_folders: inner.local_folders.clone(),
-        };
+        let saved = persisted_settings(&inner);
         (
             inner.local_folders.clone(),
             inner.loose_local_files.clone(),
@@ -891,12 +1247,7 @@ async fn remove_local_folder(
         inner
             .local_folders
             .retain(|f| !f.eq_ignore_ascii_case(&folder));
-        let saved = PersistedSettings {
-            close_to_tray: inner.close_to_tray,
-            pause_on_tray_close: inner.pause_on_tray_close,
-            minimize_ads: inner.minimize_ads,
-            local_folders: inner.local_folders.clone(),
-        };
+        let saved = persisted_settings(&inner);
         (
             inner.local_folders.clone(),
             inner.loose_local_files.clone(),
@@ -1007,6 +1358,8 @@ fn dispatch_tray_playback_action(app: &AppHandle, action: &str) {
 }
 
 fn handle_window_close_request(app: &AppHandle, state: &AppState, window: &Window) -> bool {
+    // Closing to the tray is the usual way out, and the PC may shut down before a real quit.
+    save_window_geometry(app);
     let (close_to_tray, pause_on_tray_close, local_active) = {
         let inner = state.inner.lock().unwrap();
         (inner.close_to_tray, inner.pause_on_tray_close, inner.local_active)
@@ -1257,8 +1610,17 @@ pub fn run() {
                 let _ = toggle_mini(&app_for_mini, &app_for_mini.state::<AppState>());
             });
 
-            let initial_w = 1280.0;
-            let initial_h = 840.0;
+            // Size, position and maximized state of the last run (defaults: 1280x840, centred).
+            let (initial_w, initial_h, saved_pos, saved_max) = {
+                let state = app.state::<AppState>();
+                let inner = state.inner.lock().unwrap();
+                (
+                    inner.saved_normal_size.0,
+                    inner.saved_normal_size.1,
+                    inner.saved_normal_pos,
+                    inner.saved_normal_maximized,
+                )
+            };
 
             let effects = EffectsBuilder::new()
                 .effect(Effect::Mica)
@@ -1275,8 +1637,20 @@ pub fn run() {
                 .theme(Some(Theme::Dark))
                 .effects(effects)
                 .center()
-                .visible(!start_hidden)
+                // Shown just below, once it sits where the last run left it.
+                .visible(false)
                 .build()?;
+
+            let start_pos = saved_pos.map(|pos| on_screen_pos(&window, pos, (initial_w, initial_h)));
+            if start_hidden {
+                // A --deck cold start stays in the tray: only move the hidden window.
+                if let Some((x, y)) = start_pos {
+                    let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                }
+            } else {
+                place_window_at_start(&window, start_pos, saved_max);
+                let _ = window.show();
+            }
 
             const SHARED_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion";
 
@@ -1285,11 +1659,13 @@ pub fn run() {
                     .transparent(true)
                     .additional_browser_args(SHARED_BROWSER_ARGS);
 
-            let _chrome = window.add_child(
-                chrome_builder,
-                LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(initial_w, initial_h),
-            )?;
+            // The window is already on screen, maximized when the last run was: create the UI
+            // at the window's real size, or it sits small in a corner until start-up is done.
+            let chrome_size = match window.inner_size() {
+                Ok(size) if size.width > 0 && size.height > 0 => Size::Physical(size),
+                _ => Size::Logical(LogicalSize::new(initial_w, initial_h)),
+            };
+            let _chrome = window.add_child(chrome_builder, LogicalPosition::new(0.0, 0.0), chrome_size)?;
 
             let app_for_popup = app.handle().clone();
             let app_for_load = app.handle().clone();
@@ -1348,7 +1724,13 @@ pub fn run() {
                     let mode = state.inner.lock().unwrap().mode;
                     if let Some(w) = app_handle.get_window("main") {
                         sync_webview_bounds(&w, mode);
+                        track_window_geometry(&w, &state);
                         emit_shell_state(&app_handle, &state);
+                    }
+                }
+                WindowEvent::Moved(_) => {
+                    if let Some(w) = app_handle.get_window("main") {
+                        track_window_geometry(&w, &app_handle.state::<AppState>());
                     }
                 }
                 WindowEvent::CloseRequested { api, .. } => {
@@ -1362,13 +1744,25 @@ pub fn run() {
                 _ => {}
             });
 
+            if !start_hidden {
+                let state = app.state::<AppState>();
+                if saved_max {
+                    // The webviews were created at the saved normal size, and the handler above
+                    // was not attached yet when the window came up maximized: size them once.
+                    let mode = state.inner.lock().unwrap().mode;
+                    sync_webview_bounds(&window, mode);
+                }
+                track_window_geometry(&window, &state);
+            }
+
             setup_tray(app.handle())?;
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building YouTube Music Desktop")
-        .run(|_app, event| {
+        .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                save_window_geometry(app);
                 deck::clear();
             }
         });
