@@ -36,7 +36,7 @@ Installer bundles (when run without `--no-bundle`): `src-tauri/target/release/bu
 ## Download & Install (Windows 11)
 
 1. Open the repository [**Releases**](https://github.com/horvathandras333-netizen/yt-music-desktop/releases) page on GitHub.
-2. Download `YouTube.Music_0.2.1_x64-setup.exe` (recommended NSIS installer) or `YouTube.Music_0.2.1_x64_en-US.msi` from the latest release.
+2. Download `YouTube.Music_0.2.2_x64-setup.exe` (recommended NSIS installer) or `YouTube.Music_0.2.2_x64_en-US.msi` from the latest release.
 3. Because the installer is not EV code-signed, Windows SmartScreen may show *"Windows protected your PC"* — click **More info** -> **Run anyway** to install.
 
 Future releases can be automated by pushing a version tag (`git tag v0.2.2 && git push origin v0.2.2`) or running `.github/workflows/release.yml`.
