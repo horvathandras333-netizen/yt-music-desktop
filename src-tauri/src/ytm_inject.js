@@ -310,11 +310,37 @@
     return res;
   };
 
+  let observedAuth = { syncKey: '', pageId: '', authUser: '', visitorId: '', identityToken: '' };
+  let internalInnertubeFetch = 0;
+
   const origFetch = window.fetch.bind(window);
   window.fetch = async function (input, init) {
+    const reqUrl = input instanceof Request ? input.url : String(input ?? '');
+    if (!internalInnertubeFetch && reqUrl.includes('/youtubei/v1/')) {
+      try {
+        const ytcfg = window.ytcfg;
+        const syncKey = String(
+          (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('DATASYNC_ID') : '') || ''
+        );
+        if (observedAuth.syncKey !== syncKey) {
+          observedAuth = { syncKey, pageId: '', authUser: '', visitorId: '', identityToken: '' };
+        }
+        const rawHdrs = (init && init.headers) || (input instanceof Request ? input.headers : null);
+        if (rawHdrs) {
+          const h = new Headers(rawHdrs);
+          const pageId = h.get('x-goog-pageid');
+          const authUser = h.get('x-goog-authuser');
+          const visitorId = h.get('x-goog-visitor-id');
+          const idToken = h.get('x-youtube-identity-token');
+          if (pageId) observedAuth.pageId = pageId;
+          if (authUser !== null && authUser !== '') observedAuth.authUser = authUser;
+          if (visitorId) observedAuth.visitorId = visitorId;
+          if (idToken) observedAuth.identityToken = idToken;
+        }
+      } catch (_) {}
+    }
     if (minimizeAds) {
       // input may be a string, a URL object or a Request
-      const reqUrl = input instanceof Request ? input.url : String(input ?? '');
       if (
         reqUrl.includes('doubleclick.net') ||
         reqUrl.includes('googlesyndication.com') ||
@@ -406,33 +432,104 @@
       .join('');
   }
 
+  function parseDataSyncId(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return { delegatedSessionId: '', userSessionId: '' };
+    const idx = str.indexOf('||');
+    if (idx === -1) return { delegatedSessionId: '', userSessionId: str };
+    const first = str.slice(0, idx);
+    const second = str.slice(idx + 2);
+    if (second) return { delegatedSessionId: first, userSessionId: second };
+    return { delegatedSessionId: '', userSessionId: first };
+  }
+
   async function buildInnertubeHeaders() {
     const origin = 'https://music.youtube.com';
+    const ytcfg = window.ytcfg;
+    const getCfg = (k) => (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get(k) : undefined);
+
     const headers = {
       'Content-Type': 'application/json',
       'X-Origin': origin,
-      'X-Youtube-Client-Name': '67',
+      'X-Youtube-Client-Name': String(getCfg('INNERTUBE_CONTEXT_CLIENT_NAME') || '67'),
     };
 
-    const ytcfg = window.ytcfg;
-    if (ytcfg && typeof ytcfg.get === 'function') {
-      const clientVer = ytcfg.get('INNERTUBE_CLIENT_VERSION');
-      if (clientVer) headers['X-Youtube-Client-Version'] = String(clientVer);
-      const sessionIdx = ytcfg.get('SESSION_INDEX');
-      if (sessionIdx !== undefined && sessionIdx !== null) {
-        headers['X-Goog-AuthUser'] = String(sessionIdx);
-      }
-      const pageId = ytcfg.get('DELEGATED_SESSION_ID');
-      if (pageId) {
-        headers['X-Goog-PageId'] = String(pageId);
-      }
+    const clientVer = getCfg('INNERTUBE_CLIENT_VERSION');
+    if (clientVer) headers['X-Youtube-Client-Version'] = String(clientVer);
+
+    const rawCtx = getCfg('INNERTUBE_CONTEXT');
+    const syncId = String(
+      getCfg('DATASYNC_ID') ||
+        rawCtx?.responseContext?.mainAppWebResponseContext?.datasyncId ||
+        ''
+    );
+    const parsedSync = parseDataSyncId(syncId);
+    const obs =
+      observedAuth.syncKey === syncId
+        ? observedAuth
+        : { pageId: '', authUser: '', visitorId: '', identityToken: '' };
+
+    const delegatedId = String(
+      getCfg('DELEGATED_SESSION_ID') ||
+        rawCtx?.user?.onBehalfOfUser ||
+        parsedSync.delegatedSessionId ||
+        obs.pageId ||
+        ''
+    );
+    if (delegatedId) {
+      headers['X-Goog-PageId'] = delegatedId;
     }
 
-    const sapisid = getCookie('SAPISID') || getCookie('__Secure-3PAPISID') || getCookie('__Secure-1PAPISID');
-    if (sapisid && crypto && crypto.subtle) {
+    const sessionIdx = getCfg('SESSION_INDEX');
+    if (sessionIdx !== undefined && sessionIdx !== null && String(sessionIdx) !== '') {
+      headers['X-Goog-AuthUser'] = String(sessionIdx);
+    } else if (obs.authUser) {
+      headers['X-Goog-AuthUser'] = obs.authUser;
+    } else if (delegatedId) {
+      headers['X-Goog-AuthUser'] = '0';
+    }
+
+    const visitorData = String(
+      getCfg('VISITOR_DATA') || rawCtx?.client?.visitorData || obs.visitorId || ''
+    );
+    if (visitorData) {
+      headers['X-Goog-Visitor-Id'] = visitorData;
+    }
+
+    const idToken = String(getCfg('ID_TOKEN') || obs.identityToken || '');
+    if (idToken) {
+      headers['X-Youtube-Identity-Token'] = idToken;
+    }
+
+    if (getCfg('LOGGED_IN')) {
+      headers['X-Youtube-Bootstrap-Logged-In'] = 'true';
+    }
+
+    const userSessionId = String(getCfg('USER_SESSION_ID') || parsedSync.userSessionId || '');
+    const sid1p = getCookie('__Secure-1PAPISID');
+    const sid3p = getCookie('__Secure-3PAPISID');
+    const sidMain = getCookie('SAPISID') || sid3p;
+
+    if (crypto && crypto.subtle && (sidMain || sid1p || sid3p)) {
       const ts = Math.floor(Date.now() / 1000);
-      const digest = await sha1Hex(`${ts} ${sapisid} ${origin}`);
-      headers['Authorization'] = `SAPISIDHASH ${ts}_${digest}`;
+      const authParts = [];
+      for (const [scheme, sid] of [
+        ['SAPISIDHASH', sidMain],
+        ['SAPISID1PHASH', sid1p],
+        ['SAPISID3PHASH', sid3p],
+      ]) {
+        if (!sid) continue;
+        if (userSessionId) {
+          const digest = await sha1Hex(`${userSessionId} ${ts} ${sid} ${origin}`);
+          authParts.push(`${scheme} ${ts}_${digest}_u`);
+        } else {
+          const digest = await sha1Hex(`${ts} ${sid} ${origin}`);
+          authParts.push(`${scheme} ${ts}_${digest}`);
+        }
+      }
+      if (authParts.length > 0) {
+        headers['Authorization'] = authParts.join(' ');
+      }
     }
 
     return headers;
@@ -457,12 +554,18 @@
       : `/youtubei/v1/${endpoint}?prettyPrint=false`;
 
     const headers = await buildInnertubeHeaders();
-    const res = await fetch(url, {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-      body: JSON.stringify({ context, ...payload }),
-    });
+    internalInnertubeFetch++;
+    let res;
+    try {
+      res = await origFetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ context, ...payload }),
+      });
+    } finally {
+      internalInnertubeFetch--;
+    }
     if (!res.ok) {
       throw new Error(`YouTube Music API HTTP ${res.status}`);
     }
@@ -821,7 +924,10 @@
     const shelves = sectionList ? parseShelvesFromSectionList(sectionList) : [];
     const playlistShelf =
       json?.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer;
-    const secondaryShelves = playlistShelf ? parseShelvesFromSectionList(playlistShelf) : [];
+    const secondaryShelves =
+      playlistShelf && playlistShelf !== sectionList
+        ? parseShelvesFromSectionList(playlistShelf)
+        : [];
 
     const firstBlock =
       json?.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content
@@ -854,6 +960,123 @@
       meta,
       shelves: [...shelves, ...secondaryShelves],
     };
+  }
+
+  function extractContinuationTokenFromList(items) {
+    if (!Array.isArray(items) || items.length === 0) return '';
+    for (let i = items.length - 1; i >= 0; i--) {
+      const cir = items[i]?.continuationItemRenderer;
+      if (!cir) continue;
+      const ep = cir.continuationEndpoint;
+      const direct = ep?.continuationCommand?.token;
+      if (direct) return String(direct);
+      const cmds = ep?.commandExecutorCommand?.commands;
+      if (Array.isArray(cmds)) {
+        for (const cmd of cmds) {
+          const cc = cmd?.continuationCommand;
+          if (cc?.token && (!cc.request || cc.request === 'CONTINUATION_REQUEST_TYPE_BROWSE')) {
+            return String(cc.token);
+          }
+        }
+      }
+    }
+    return '';
+  }
+
+  function extractPlaylistShelfContinuation(json) {
+    const lists = [];
+    const primary = findSectionList(json?.contents);
+    if (primary) lists.push(primary);
+    const secondary =
+      json?.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer;
+    if (secondary && secondary !== primary) lists.push(secondary);
+
+    for (const sl of lists) {
+      for (const sec of sl?.contents || []) {
+        const candidates = [];
+        if (sec?.musicPlaylistShelfRenderer) candidates.push(sec.musicPlaylistShelfRenderer);
+        if (sec?.itemSectionRenderer?.contents) {
+          for (const inner of sec.itemSectionRenderer.contents) {
+            if (inner?.musicPlaylistShelfRenderer) candidates.push(inner.musicPlaylistShelfRenderer);
+          }
+        }
+        for (const p of candidates) {
+          const token =
+            extractContinuationTokenFromList(p.contents) ||
+            String(p.continuations?.[0]?.nextContinuationData?.continuation || '') ||
+            extractContinuationTokenFromList(sl.contents) ||
+            String(sl.continuations?.[0]?.nextContinuationData?.continuation || '');
+          if (token) {
+            return {
+              playlistId: String(p.playlistId || ''),
+              token,
+            };
+          }
+        }
+      }
+    }
+    return { playlistId: '', token: '' };
+  }
+
+  async function fetchPlaylistContinuations(json, norm, maxPages = 20) {
+    const initial = extractPlaylistShelfContinuation(json);
+    let token = initial.token;
+    const playlistId = initial.playlistId || norm?.meta?.playlistId || '';
+    if (!token || !norm || !Array.isArray(norm.shelves)) return norm;
+
+    let targetShelf = norm.shelves.find((s) => s && s.layout === 'list');
+    if (!targetShelf) {
+      targetShelf = { title: 'Tracks', layout: 'list', items: [] };
+      norm.shelves.push(targetShelf);
+    }
+
+    const seen = new Set();
+    let pages = 0;
+    while (token && !seen.has(token) && pages < maxPages) {
+      seen.add(token);
+      pages++;
+      let contJson;
+      try {
+        contJson = await innertubePost('browse', { continuation: token });
+      } catch (_) {
+        break;
+      }
+
+      let rawItems = [];
+      for (const action of contJson?.onResponseReceivedActions || []) {
+        const ci = action?.appendContinuationItemsAction?.continuationItems;
+        if (Array.isArray(ci) && ci.length > 0) {
+          rawItems = rawItems.concat(ci);
+        }
+      }
+      const legacyShelf =
+        contJson?.continuationContents?.musicPlaylistShelfContinuation ||
+        contJson?.continuationContents?.musicShelfContinuation ||
+        null;
+      if (rawItems.length === 0 && Array.isArray(legacyShelf?.contents)) {
+        rawItems = legacyShelf.contents;
+      }
+      if (rawItems.length === 0) break;
+
+      let added = 0;
+      for (const raw of rawItems) {
+        if (raw?.continuationItemRenderer) continue;
+        const parsed = parseResponsiveItem(raw) || parseTwoRowItem(raw);
+        if (parsed && parsed.title) {
+          if (!parsed.playlistId && playlistId) parsed.playlistId = playlistId;
+          targetShelf.items.push(parsed);
+          added++;
+        }
+      }
+
+      const nextToken =
+        extractContinuationTokenFromList(rawItems) ||
+        String(legacyShelf?.continuations?.[0]?.nextContinuationData?.continuation || '');
+      if (!nextToken || added === 0) break;
+      token = nextToken;
+    }
+
+    return norm;
   }
 
   function normalizeSearch(json) {
@@ -1027,6 +1250,51 @@
     return false;
   }
 
+  const playlistOptionCache = new Map();
+
+  function setPlaylistOptionCache(key, val) {
+    if (playlistOptionCache.has(key)) playlistOptionCache.delete(key);
+    playlistOptionCache.set(key, val);
+    while (playlistOptionCache.size > 250) {
+      const oldest = playlistOptionCache.keys().next().value;
+      playlistOptionCache.delete(oldest);
+    }
+  }
+
+  function findConfirmDialogRenderer(root, depth = 0) {
+    if (!root || typeof root !== 'object' || depth > 8) return null;
+    if (root.confirmDialogRenderer && typeof root.confirmDialogRenderer === 'object') {
+      return root.confirmDialogRenderer;
+    }
+    if (Array.isArray(root)) {
+      for (const item of root) {
+        const found = findConfirmDialogRenderer(item, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+    for (const val of Object.values(root)) {
+      if (val && typeof val === 'object') {
+        const found = findConfirmDialogRenderer(val, depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function extractPlaylistToastMessage(json) {
+    for (const a of json?.actions || []) {
+      const ntr = a?.addToToastAction?.item?.notificationTextRenderer;
+      const nar = a?.addToToastAction?.item?.notificationActionRenderer;
+      const msg =
+        textFromRuns(ntr?.failureResponseText) ||
+        textFromRuns(nar?.responseText) ||
+        textFromRuns(ntr?.successResponseText);
+      if (msg) return msg;
+    }
+    return '';
+  }
+
   window.__ytmRpc = async (reqId, kind, params = {}) => {
     try {
       let data = null;
@@ -1055,7 +1323,7 @@
         data = normalizeBrowse(json);
       } else if (kind === 'liked_songs') {
         const json = await innertubePost('browse', { browseId: 'FEmusic_liked_videos' });
-        data = normalizeBrowse(json);
+        data = await fetchPlaylistContinuations(json, normalizeBrowse(json, 'FEmusic_liked_videos'));
       } else if (kind === 'library_albums') {
         const json = await innertubePost('browse', { browseId: 'FEmusic_liked_albums' });
         data = normalizeBrowse(json);
@@ -1066,7 +1334,7 @@
         const body = { browseId: params.browseId };
         if (params.params) body.params = params.params;
         const json = await innertubePost('browse', body);
-        data = normalizeBrowse(json, params.browseId || '');
+        data = await fetchPlaylistContinuations(json, normalizeBrowse(json, params.browseId || ''));
       } else if (kind === 'search') {
         const body = { query: params.query || '' };
         if (params.params) body.params = params.params;
@@ -1214,6 +1482,14 @@
           .map((entry) => {
             const p = entry?.playlistAddToOptionRenderer;
             if (!p || !p.playlistId) return null;
+            const normId = normalizePlaylistId(p.playlistId);
+            if (normId) {
+              setPlaylistOptionCache(`${videoId}|${normId}`, {
+                containsVideo:
+                  p.containsSelectedVideos === 'ALL' || p.containsSelectedVideos === 'PARTIAL',
+                params: String(p.serviceEndpoint?.playlistEditEndpoint?.params || ''),
+              });
+            }
             return {
               playlistId: String(p.playlistId),
               title: textFromRuns(p.title),
@@ -1232,16 +1508,17 @@
           await innertubePost('like/like', { target: { videoId } });
           data = { ok: true, status: 'added' };
         } else {
+          const cacheKey = `${videoId}|${playlistId}`;
+          const cachedOpt = playlistOptionCache.get(cacheKey);
           const action = allowDuplicate
-            ? { addedVideoId: videoId, action: 'ACTION_ADD_VIDEO' }
+            ? { addedVideoId: videoId, action: 'ACTION_ADD_VIDEO', dedupeOption: 'DEDUPE_OPTION_SKIP' }
             : { addedVideoId: videoId, action: 'ACTION_ADD_VIDEO', dedupeOption: 'DEDUPE_OPTION_CHECK' };
-          const json = await innertubePost('browse/edit_playlist', {
-            playlistId,
-            actions: [action],
-          });
-          const popupConfirm = (json?.actions || []).find(
-            (a) => a?.openPopupAction?.popup?.confirmDialogRenderer
-          )?.openPopupAction?.popup?.confirmDialogRenderer;
+          const reqBody = { playlistId, actions: [action] };
+          if (!allowDuplicate && cachedOpt?.params) {
+            reqBody.params = cachedOpt.params;
+          }
+          const json = await innertubePost('browse/edit_playlist', reqBody);
+          const popupConfirm = !allowDuplicate ? findConfirmDialogRenderer(json) : null;
           if (popupConfirm) {
             const msg = (popupConfirm.dialogMessages || []).map(textFromRuns).filter(Boolean).join(' ');
             data = {
@@ -1250,11 +1527,45 @@
               message: msg || 'This song is already in the playlist.',
             };
           } else if (json?.status && json.status !== 'STATUS_SUCCEEDED') {
-            const toastMsg = (json?.actions || [])
-              .map((a) => textFromRuns(a?.addToToastAction?.item?.notificationTextRenderer?.successResponseText))
-              .find(Boolean);
-            throw new Error(toastMsg || `Could not add to playlist (${json.status})`);
+            if (!allowDuplicate) {
+              if (cachedOpt?.containsVideo) {
+                data = {
+                  ok: false,
+                  status: 'duplicate',
+                  message: 'This song is already in the playlist.',
+                };
+              } else {
+                let plNorm = null;
+                try {
+                  const plJson = await innertubePost('browse', { browseId: `VL${playlistId}` });
+                  plNorm = await fetchPlaylistContinuations(
+                    plJson,
+                    normalizeBrowse(plJson, `VL${playlistId}`)
+                  );
+                } catch (_) {}
+                if (plNorm) {
+                  const alreadyInPlaylist = (plNorm.shelves || []).some((s) =>
+                    (s.items || []).some((it) => it && it.videoId === videoId)
+                  );
+                  if (alreadyInPlaylist) {
+                    setPlaylistOptionCache(cacheKey, { ...(cachedOpt || {}), containsVideo: true });
+                    data = {
+                      ok: false,
+                      status: 'duplicate',
+                      message: 'This song is already in the playlist.',
+                    };
+                  } else if (plNorm.meta && plNorm.meta.editable === false) {
+                    throw new Error('This playlist is read-only and cannot be edited.');
+                  }
+                }
+              }
+            }
+            if (!data) {
+              const toastMsg = extractPlaylistToastMessage(json);
+              throw new Error(toastMsg || `Could not add to playlist (${json.status})`);
+            }
           } else {
+            setPlaylistOptionCache(cacheKey, { ...(cachedOpt || {}), containsVideo: true });
             data = { ok: true, status: 'added' };
           }
         }

@@ -3864,6 +3864,10 @@ async function commitAddToPlaylist(
 
 function openAddToPlaylistModal(track: ModalTrack) {
   if (!track.videoId) return;
+  if (track.videoId.startsWith('local:')) {
+    showToast('Local files cannot be added to YouTube Music playlists');
+    return;
+  }
   closeAddSongsModal();
   activeModalTrack = track;
   modalPlaylistOptions = [];
